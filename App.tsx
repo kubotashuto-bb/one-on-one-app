@@ -369,6 +369,12 @@ export default function App() {
     }
   };
 
+  const handleJumpToRecordForMember = (memberId: string) => {
+    setSelectedMemberId(memberId);
+    setMeetingDate(getTodayISO());
+    setActiveTab('record');
+  };
+
   const requestGoogleDocsAccessToken = async (forceRefresh = false): Promise<string> => {
     if (!forceRefresh) {
       const cached = sessionStorage.getItem(GDOCS_TOKEN_STORAGE_KEY);
@@ -934,7 +940,51 @@ ${transcript || 'なし'}
 
   const allDepartments = Array.from(new Set([...members.map((m) => m.department), ...visibleLogs.map((l) => l.department)])).filter(Boolean);
   const monthLogs = visibleLogs.filter((l) => (l.meetingDate || '').startsWith(selectedMonth));
-  const doneMemberEmailsThisMonth = new Set(monthLogs.map((l) => l.memberEmail.toLowerCase()));
+
+  // 選択月における部員ごとの実施回数集計
+  const monthCountByEmail = new Map<string, number>();
+  monthLogs.forEach((l) => {
+    const key = l.memberEmail.toLowerCase();
+    monthCountByEmail.set(key, (monthCountByEmail.get(key) || 0) + 1);
+  });
+  const doneMemberCountThisMonth = monthCountByEmail.size;
+
+  // 部員ごとの直近面談におけるリスク度（高リスク・要注意のフォロー見落とし防止用）
+  const latestRiskByEmail = new Map<string, RiskLevel>();
+  [...visibleLogs]
+    .sort((a, b) => (b.meetingDate || '').localeCompare(a.meetingDate || ''))
+    .forEach((l) => {
+      const key = l.memberEmail.toLowerCase();
+      if (!latestRiskByEmail.has(key) && l.aiSummary?.riskLevel) {
+        latestRiskByEmail.set(key, l.aiSummary.riskLevel);
+      }
+    });
+
+  // 同月に2回以上実施したログの「同月○回目」ラベル集計
+  const logSessionOrderMap = new Map<string, { index: number; total: number }>();
+  const logsByMemberAndMonth = new Map<string, OneOnOneLog[]>();
+  visibleLogs.forEach((l) => {
+    const ym = (l.meetingDate || '').slice(0, 7);
+    if (!ym) return;
+    const key = `${l.memberEmail.toLowerCase()}__${ym}`;
+    const list = logsByMemberAndMonth.get(key) || [];
+    list.push(l);
+    logsByMemberAndMonth.set(key, list);
+  });
+  logsByMemberAndMonth.forEach((group) => {
+    if (group.length < 2) return;
+    const sortedAsc = [...group].sort((a, b) => {
+      const dateCmp = (a.meetingDate || '').localeCompare(b.meetingDate || '');
+      if (dateCmp !== 0) return dateCmp;
+      const aTime = a.createdAt && typeof a.createdAt.toDate === 'function' ? a.createdAt.toDate().getTime() : 0;
+      const bTime = b.createdAt && typeof b.createdAt.toDate === 'function' ? b.createdAt.toDate().getTime() : 0;
+      return aTime - bTime;
+    });
+    sortedAsc.forEach((item, idx) => {
+      logSessionOrderMap.set(item.id, { index: idx + 1, total: sortedAsc.length });
+    });
+  });
+
   const filteredMembers = members.filter((m) => overviewDeptFilter === 'すべて' || m.department === overviewDeptFilter);
 
   const filteredLogs = visibleLogs.filter((l) => {
@@ -958,6 +1008,22 @@ ${transcript || 'なし'}
   const selectedLog = visibleLogs.find((l) => l.id === selectedLogId) || null;
   const selectedAction = visibleActions.find((a) => a.id === selectedActionId) || null;
   const currentTargetName = members.find((m) => m.id === selectedMemberId)?.name || manualMemberName.trim() || '対象部員';
+
+  // 記録タブで選択中の部員が、指定月にすでに何回実施済みか判定
+  const currentTargetEmail = (
+    members.find((m) => m.id === selectedMemberId)?.email || manualMemberEmail
+  ).trim().toLowerCase();
+  const recordMonthPrefix = (meetingDate || getTodayISO()).slice(0, 7);
+  const recordMonthLabel = recordMonthPrefix.includes('-')
+    ? `${Number(recordMonthPrefix.split('-')[1])}月`
+    : '同月';
+  const existingLogsInRecordMonth = currentTargetEmail
+    ? visibleLogs.filter(
+        (l) =>
+          l.memberEmail.toLowerCase() === currentTargetEmail &&
+          (l.meetingDate || '').startsWith(recordMonthPrefix)
+      ).length
+    : 0;
 
   const boardColumns: { key: ActionStatus; label: string; dot: string; badge: string; bg: string }[] = [
     { key: '未着手', label: '未着手', dot: 'bg-blue-500', badge: 'bg-blue-100 text-blue-700', bg: 'bg-slate-100/80' },
@@ -1019,7 +1085,9 @@ ${transcript || 'なし'}
             <div className="bg-white px-4 py-3 rounded-2xl border border-slate-200/80 shadow-sm flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-3 text-xs">
                 <span className="font-black text-sm text-slate-900 mr-1">サマリー</span>
-                <span className="bg-emerald-50 text-emerald-800 font-bold px-2.5 py-1 rounded-lg">今月実施 {monthLogs.length}件</span>
+                <span className="bg-emerald-50 text-emerald-800 font-bold px-2.5 py-1 rounded-lg">
+                  今月実施 {doneMemberCountThisMonth}名（延べ{monthLogs.length}回）
+                </span>
                 <span className="bg-slate-100 text-slate-700 font-bold px-2.5 py-1 rounded-lg">累計 {visibleLogs.length}件</span>
                 <span className="bg-amber-50 text-amber-800 font-bold px-2.5 py-1 rounded-lg">未完了アクション {activeActionCount}件</span>
                 {highRiskCount > 0 && <span className="bg-rose-50 text-rose-700 font-bold px-2.5 py-1 rounded-lg">要フォロー {highRiskCount}件</span>}
@@ -1031,9 +1099,10 @@ ${transcript || 'なし'}
 
             <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <h3 className="font-bold text-xs md:text-sm text-slate-900">📅 月次実施チェック</h3>
                   <input type="month" value={selectedMonth} onChange={(e) => setSelectedMonth(e.target.value)} className="text-xs font-bold border border-slate-300 rounded-lg px-2 py-1 bg-white text-slate-900 outline-none focus:border-emerald-500" />
+                  <span className="text-[11px] text-slate-400">※「✓ 済」の人も「＋追加」から同月2回目以降を記録できます</span>
                 </div>
                 <div className="flex flex-wrap gap-1">
                   <button onClick={() => setOverviewDeptFilter('すべて')} className={`text-[11px] font-bold px-2.5 py-1 rounded-full ${overviewDeptFilter === 'すべて' ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-600'}`}>すべて</button>
@@ -1050,17 +1119,44 @@ ${transcript || 'なし'}
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
                   {filteredMembers.map((m) => {
-                    const isDone = doneMemberEmailsThisMonth.has(m.email.toLowerCase());
+                    const monthCount = monthCountByEmail.get(m.email.toLowerCase()) || 0;
+                    const isDone = monthCount > 0;
+                    const latestRisk = latestRiskByEmail.get(m.email.toLowerCase());
+
                     return (
-                      <div key={m.id} className={`px-3 py-2 rounded-xl border flex items-center justify-between gap-2 ${isDone ? 'bg-emerald-50/50 border-emerald-200' : 'bg-white border-slate-200'}`}>
+                      <div key={m.id} className={`px-3 py-2 rounded-xl border flex items-center justify-between gap-1.5 ${isDone ? 'bg-emerald-50/50 border-emerald-200' : 'bg-white border-slate-200'}`}>
                         <div className="min-w-0 flex items-center gap-1.5">
                           <span className="font-bold text-xs text-slate-900 truncate">{m.name}</span>
                           <span className="text-[10px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded shrink-0">{m.department}</span>
+                          {latestRisk === '高リスク' && (
+                            <span className="text-[10px] font-bold bg-rose-100 text-rose-700 px-1.5 py-0.5 rounded shrink-0">高リスク</span>
+                          )}
+                          {latestRisk === '要注意' && (
+                            <span className="text-[10px] font-bold bg-amber-100 text-amber-700 px-1.5 py-0.5 rounded shrink-0">要注意</span>
+                          )}
                         </div>
                         {isDone ? (
-                          <span className="text-[10px] font-bold bg-emerald-600 text-white px-2 py-0.5 rounded-md shrink-0">✓ 済</span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <span className="text-[10px] font-bold bg-emerald-600 text-white px-2 py-0.5 rounded-md">
+                              {monthCount === 1 ? '✓ 済' : `✓ 済(${monthCount}回)`}
+                            </span>
+                            <button
+                              type="button"
+                              title={`${m.name}さんの今月${monthCount + 1}回目の1on1を追加記録する`}
+                              onClick={() => handleJumpToRecordForMember(m.id)}
+                              className="text-[10px] font-bold bg-white hover:bg-emerald-600 text-emerald-700 hover:text-white border border-emerald-300 px-1.5 py-0.5 rounded-md transition-colors cursor-pointer"
+                            >
+                              ＋追加
+                            </button>
+                          </div>
                         ) : (
-                          <button onClick={() => { setSelectedMemberId(m.id); setActiveTab('record'); }} className="text-[10px] font-bold bg-slate-900 hover:bg-emerald-600 text-white px-2 py-0.5 rounded-md shrink-0 transition-colors">記録 →</button>
+                          <button
+                            type="button"
+                            onClick={() => handleJumpToRecordForMember(m.id)}
+                            className="text-[10px] font-bold bg-slate-900 hover:bg-emerald-600 text-white px-2 py-0.5 rounded-md shrink-0 transition-colors cursor-pointer"
+                          >
+                            記録 →
+                          </button>
                         )}
                       </div>
                     );
@@ -1089,6 +1185,7 @@ ${transcript || 'なし'}
                 <div className="divide-y divide-slate-100">
                   {filteredLogs.map((log) => {
                     const isManager = log.managerEmail.toLowerCase() === userEmail;
+                    const sessionOrder = logSessionOrderMap.get(log.id);
                     return (
                       <div key={log.id} onClick={() => openLogModal(log)} className="cursor-pointer py-3 px-2 hover:bg-slate-50 rounded-xl transition-colors space-y-1">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1096,6 +1193,11 @@ ${transcript || 'なし'}
                             <span className="font-bold text-xs md:text-sm text-slate-900">👤 {log.memberName}</span>
                             <span className="text-[10px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full">{log.department}</span>
                             <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${riskBadgeStyle(log.aiSummary?.riskLevel)}`}>{log.aiSummary?.riskLevel || '通常'}</span>
+                            {sessionOrder && (
+                              <span className="text-[10px] font-bold bg-teal-50 text-teal-700 border border-teal-200 px-2 py-0.5 rounded-full">
+                                同月{sessionOrder.index}回目
+                              </span>
+                            )}
                             {isManager && log.privateMemo && <span className="text-[10px] font-bold bg-slate-800 text-white px-2 py-0.5 rounded-full">🔒 メモ</span>}
                           </div>
                           <div className="flex items-center gap-2 text-xs">
@@ -1145,6 +1247,12 @@ ${transcript || 'なし'}
                   <input type="text" placeholder="氏名" value={manualMemberName} onChange={(e) => setManualMemberName(e.target.value)} className="bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-emerald-500" />
                   <input type="email" placeholder="メールアドレス" value={manualMemberEmail} onChange={(e) => setManualMemberEmail(e.target.value)} className="bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-emerald-500" />
                   <input type="text" placeholder="部署名" value={manualDepartment} onChange={(e) => setManualDepartment(e.target.value)} className="bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-emerald-500" />
+                </div>
+              )}
+
+              {existingLogsInRecordMonth > 0 && (
+                <div className="bg-emerald-50/70 border border-emerald-200 text-emerald-800 px-3 py-2 rounded-xl text-[11px] font-bold leading-relaxed">
+                  📌 {currentTargetName}さんは{recordMonthLabel}に{existingLogsInRecordMonth}回実施済みです（既存のログは上書きされず、{existingLogsInRecordMonth + 1}回目の記録として追加保存されます）
                 </div>
               )}
 
@@ -1552,6 +1660,7 @@ ${transcript || 'なし'}
         const isMemberViewer = selectedLog.memberEmail.toLowerCase() === userEmail;
         const managerList = selectedLog.aiSummary?.managerActions ?? selectedLog.aiSummary?.nextActions ?? [];
         const memberList = selectedLog.aiSummary?.memberActions ?? [];
+        const modalSessionOrder = logSessionOrderMap.get(selectedLog.id);
 
         return (
           <div onClick={() => { setSelectedLogId(null); setIsEditingLog(false); }} className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4 text-left">
@@ -1562,6 +1671,11 @@ ${transcript || 'なし'}
                     <span className="text-[11px] font-bold bg-slate-200 text-slate-700 px-2 py-0.5 rounded-full">{selectedLog.meetingDate}</span>
                     <span className="text-[11px] font-bold bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-full">{selectedLog.department}</span>
                     <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full border ${riskBadgeStyle(selectedLog.aiSummary?.riskLevel)}`}>{selectedLog.aiSummary?.riskLevel || '通常'}</span>
+                    {modalSessionOrder && (
+                      <span className="text-[11px] font-bold bg-teal-50 text-teal-700 border border-teal-200 px-2 py-0.5 rounded-full">
+                        同月{modalSessionOrder.index}回目（全{modalSessionOrder.total}回）
+                      </span>
+                    )}
                   </div>
                   <h3 className="text-base font-black text-slate-900">👤 {selectedLog.memberName} さんの1on1記録</h3>
                   <p className="text-[11px] text-slate-400">{selectedLog.memberEmail}</p>
