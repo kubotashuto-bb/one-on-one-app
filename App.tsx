@@ -23,6 +23,7 @@ type ActionStatus = '未着手' | '対応中' | '完了';
 type ActionPriority = '通常' | '急ぎ';
 type MemberRole = '部員' | '部長';
 type ActionOwner = '部長' | '部員';
+type RecordingState = 'idle' | 'recording' | 'muted';
 
 interface FirestoreTimestamp {
   toDate?: () => Date;
@@ -64,24 +65,6 @@ interface OneOnOneLog {
   createdAt?: FirestoreTimestamp | null;
 }
 
-interface LogEditForm {
-  meetingDate: string;
-  memberName: string;
-  memberEmail: string;
-  department: string;
-  rawMemo: string;
-  privateMemo: string;
-  transcript: string;
-  docUrl: string;
-  riskLevel: RiskLevel;
-  overview: string;
-  issues: string;
-  background: string;
-  direction: string;
-  managerActions: string[];
-  memberActions: string[];
-}
-
 interface ActionHistoryItem {
   id: string;
   type: 'comment' | 'status' | 'priority';
@@ -106,6 +89,24 @@ interface ActionItem {
   managerEmail: string;
   history?: ActionHistoryItem[];
   createdAt?: FirestoreTimestamp | null;
+}
+
+interface EditLogFormState {
+  meetingDate: string;
+  memberName: string;
+  memberEmail: string;
+  department: string;
+  rawMemo: string;
+  privateMemo: string;
+  transcript: string;
+  docUrl: string;
+  overview: string;
+  issues: string;
+  background: string;
+  direction: string;
+  riskLevel: RiskLevel;
+  managerActionsText: string;
+  memberActionsText: string;
 }
 
 interface BrowserSpeechRecognitionEvent {
@@ -172,6 +173,7 @@ const formatActionShortDate = (item: ActionItem) => {
   return '今日';
 };
 
+// Meet等の文字起こし貼り付け時に「話者名：発言」があれば色分けし、なければ通常テキストとして表示
 const parseTranscriptLine = (
   line: string,
   managerName: string,
@@ -230,7 +232,7 @@ const buildFallbackSummary = (
 
   const background =
     transcript.trim().length > 30
-      ? '面談内の対話内容より、現在の担当業務・環境面でのギャップや負荷状況が背景にあると推察される。'
+      ? '面談内の発言内容より、現在の担当業務・環境面でのギャップや負荷状況が背景にあると推察される。'
       : '日々の業務進行とキャリア志向のすり合わせ過程で挙がった内容。';
 
   const direction = hasHighRisk
@@ -274,90 +276,6 @@ const buildFallbackSummary = (
   };
 };
 
-// AI要約の共通リクエスト処理（話者ラベルなしでも文脈から推測）
-const requestAISummaryWithFallback = async (params: {
-  memberName: string;
-  department: string;
-  rawMemo: string;
-  transcript: string;
-  onAbortController?: (c: AbortController) => void;
-  isCancelled?: () => boolean;
-}): Promise<AISummaryResult | null> => {
-  const { memberName, department, rawMemo, transcript, onAbortController, isCancelled } = params;
-
-  if (GEMINI_API_KEY) {
-    const prompt = `あなたはマネジメント支援AIです。以下の1on1面談の「ざっくりメモ」と「会話ログ」を分析し、面談記録と、部長側・対象部員側それぞれのネクストアクションを構造化JSONのみで出力してください。
-※会話ログに発言者名が記載されていない場合でも、質問・傾聴・フィードバック側を「部長」、業務報告や悩み・キャリア相談側を「対象部員」として文脈から推測して整理してください。
-
-【対象部員】${memberName}（${department}）
-【ざっくりメモ】
-${rawMemo || 'なし'}
-【会話ログ】
-${transcript || 'なし'}
-
-【出力JSON形式】
-{
-  "overview": "面談全体の簡潔な要約（1〜2文）",
-  "issues": "現状の課題",
-  "background": "課題の背景・要因",
-  "direction": "解決に向けた方向性・サポート方針",
-  "managerActions": ["部長側が取り組むネクストアクション1", "部長側アクション2"],
-  "memberActions": ["対象部員本人が取り組むネクストアクション1", "部員側アクション2"],
-  "riskLevel": "通常 または 要注意 または 高リスク"
-}`;
-
-    const models = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
-    for (const modelName of models) {
-      if (isCancelled?.()) return null;
-      const controller = new AbortController();
-      onAbortController?.(controller);
-      const timeoutId = setTimeout(() => controller.abort(), 15000);
-
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${GEMINI_API_KEY}`;
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            contents: [{ role: 'user', parts: [{ text: prompt }] }],
-            generationConfig: { responseMimeType: 'application/json' },
-          }),
-        });
-        clearTimeout(timeoutId);
-
-        if (!response.ok) continue;
-
-        const data = await response.json();
-        const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        const parsed = JSON.parse(
-          rawText.replace(/```json\n?|\n?```/g, '').trim()
-        ) as Partial<AISummaryResult>;
-
-        if (isCancelled?.()) return null;
-        return {
-          overview: parsed.overview || '',
-          issues: parsed.issues || '',
-          background: parsed.background || '',
-          direction: parsed.direction || '',
-          managerActions: Array.isArray(parsed.managerActions) ? parsed.managerActions : [],
-          memberActions: Array.isArray(parsed.memberActions) ? parsed.memberActions : [],
-          riskLevel:
-            parsed.riskLevel === '高リスク' || parsed.riskLevel === '要注意'
-              ? parsed.riskLevel
-              : '通常',
-        };
-      } catch {
-        clearTimeout(timeoutId);
-        if (isCancelled?.()) return null;
-      }
-    }
-  }
-
-  if (isCancelled?.()) return null;
-  return buildFallbackSummary(memberName, rawMemo, transcript);
-};
-
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [activeTab, setActiveTab] = useState<'overview' | 'record' | 'board' | 'members'>(
@@ -368,17 +286,16 @@ export default function App() {
   const [logs, setLogs] = useState<OneOnOneLog[]>([]);
   const [actions, setActions] = useState<ActionItem[]>([]);
 
-  // 実施状況＆ログ詳細・あとから編集用State
+  // 実施状況＆ログ詳細・編集用State
   const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthPrefix());
   const [overviewDeptFilter, setOverviewDeptFilter] = useState('すべて');
   const [overviewSearch, setOverviewSearch] = useState('');
   const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
-  const [isLogEditing, setIsLogEditing] = useState(false);
-  const [logEditForm, setLogEditForm] = useState<LogEditForm | null>(null);
+  const [isEditingLog, setIsEditingLog] = useState(false);
+  const [editLogForm, setEditLogForm] = useState<EditLogFormState | null>(null);
   const [isSavingLogEdit, setIsSavingLogEdit] = useState(false);
-  const [isRegeneratingInEdit, setIsRegeneratingInEdit] = useState(false);
 
-  // 1on1新規記録フォーム用State
+  // 1on1記録フォーム用State
   const [meetingDate, setMeetingDate] = useState(getTodayISO());
   const [selectedMemberId, setSelectedMemberId] = useState('');
   const [manualMemberName, setManualMemberName] = useState('');
@@ -387,11 +304,11 @@ export default function App() {
   const [rawMemo, setRawMemo] = useState('');
   const [privateMemo, setPrivateMemo] = useState('');
   const [transcript, setTranscript] = useState('');
-  const [omitTranscriptOnSave, setOmitTranscriptOnSave] = useState(false);
   const [docUrl, setDocUrl] = useState('');
+  const [omitTranscriptOnSave, setOmitTranscriptOnSave] = useState(false);
 
-  // ハンズフリー音声文字起こしState（話者切替不要）
-  const [isRecording, setIsRecording] = useState(false);
+  // リアルタイム音声認識（話者切替なし ＋ オフレコ一時ミュート対応）
+  const [recordingState, setRecordingState] = useState<RecordingState>('idle');
   const [interimText, setInterimText] = useState('');
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const keepRecordingRef = useRef(false);
@@ -476,137 +393,10 @@ export default function App() {
     if (confirm('ログアウトしますか？')) await signOut(auth);
   };
 
-  // ログ詳細モーダルを開く（閲覧モード or 直接編集モード）
-  const openLogModal = (log: OneOnOneLog, startEdit = false) => {
-    setSelectedLogId(log.id);
-    setLogEditForm({
-      meetingDate: log.meetingDate || getTodayISO(),
-      memberName: log.memberName || '',
-      memberEmail: log.memberEmail || '',
-      department: log.department || '',
-      rawMemo: log.rawMemo || '',
-      privateMemo: log.privateMemo || '',
-      transcript: log.transcript || '',
-      docUrl: log.docUrl || '',
-      riskLevel: log.aiSummary?.riskLevel || '通常',
-      overview: log.aiSummary?.overview || '',
-      issues: log.aiSummary?.issues || '',
-      background: log.aiSummary?.background || '',
-      direction: log.aiSummary?.direction || '',
-      managerActions: [
-        ...(log.aiSummary?.managerActions ?? log.aiSummary?.nextActions ?? []),
-      ],
-      memberActions: [...(log.aiSummary?.memberActions ?? [])],
-    });
-    setIsLogEditing(startEdit);
-  };
-
-  const closeLogModal = () => {
-    setSelectedLogId(null);
-    setIsLogEditing(false);
-    setLogEditForm(null);
-  };
-
-  // 保存済みログの編集内容を保存（紐づく課題カードの部署・氏名も連動更新）
-  const handleSaveLogEdit = async () => {
-    if (!selectedLogId || !logEditForm) return;
-    const cleanName = logEditForm.memberName.trim();
-    const cleanEmail = logEditForm.memberEmail.trim().toLowerCase();
-    const cleanDept = logEditForm.department.trim() || '未設定';
-
-    if (!cleanName || !cleanEmail) {
-      alert('対象部員の氏名とメールアドレスは必須です。');
-      return;
-    }
-
-    setIsSavingLogEdit(true);
-    try {
-      const cleanMgrActions = logEditForm.managerActions.map((s) => s.trim()).filter(Boolean);
-      const cleanMemActions = logEditForm.memberActions.map((s) => s.trim()).filter(Boolean);
-
-      await updateDoc(doc(db, 'oneOnOneLogs', selectedLogId), {
-        meetingDate: logEditForm.meetingDate,
-        memberName: cleanName,
-        memberEmail: cleanEmail,
-        department: cleanDept,
-        rawMemo: logEditForm.rawMemo.trim(),
-        privateMemo: logEditForm.privateMemo.trim(),
-        transcript: logEditForm.transcript.trim(),
-        docUrl: logEditForm.docUrl.trim(),
-        aiSummary: {
-          overview: logEditForm.overview.trim(),
-          issues: logEditForm.issues.trim(),
-          background: logEditForm.background.trim(),
-          direction: logEditForm.direction.trim(),
-          riskLevel: logEditForm.riskLevel,
-          managerActions: cleanMgrActions,
-          memberActions: cleanMemActions,
-        },
-      });
-
-      // 同じログから生成された課題カードの部署・氏名・メール・面談日も同期
-      const linkedActions = actions.filter((a) => a.logId === selectedLogId);
-      if (linkedActions.length > 0) {
-        await Promise.all(
-          linkedActions.map((a) =>
-            updateDoc(doc(db, 'oneOnOneActions', a.id), {
-              meetingDate: logEditForm.meetingDate,
-              memberName: cleanName,
-              memberEmail: cleanEmail,
-              department: cleanDept,
-            })
-          )
-        );
-      }
-
-      setIsLogEditing(false);
-      alert('✅ 1on1ログの変更を保存しました！');
-    } catch {
-      alert('更新に失敗しました。');
-    } finally {
-      setIsSavingLogEdit(false);
-    }
-  };
-
-  // 編集モーダル内でメモ・会話ログからAI要約を再生成
-  const handleRegenerateSummaryInEdit = async () => {
-    if (!logEditForm) return;
-    if (!logEditForm.rawMemo.trim() && !logEditForm.transcript.trim()) {
-      alert('ざっくりメモ、または会話ログを入力してから再生成してください。');
-      return;
-    }
-
-    setIsRegeneratingInEdit(true);
-    try {
-      const result = await requestAISummaryWithFallback({
-        memberName: logEditForm.memberName.trim() || '部員',
-        department: logEditForm.department.trim() || '未設定',
-        rawMemo: logEditForm.rawMemo,
-        transcript: logEditForm.transcript,
-      });
-      if (result) {
-        setLogEditForm((prev) =>
-          prev
-            ? {
-                ...prev,
-                overview: result.overview,
-                issues: result.issues,
-                background: result.background,
-                direction: result.direction,
-                riskLevel: result.riskLevel,
-                managerActions: result.managerActions,
-                memberActions: result.memberActions,
-              }
-            : null
-        );
-      }
-    } finally {
-      setIsRegeneratingInEdit(false);
-    }
-  };
-
-  // ハンズフリー連続文字起こし（話者切替なし・音声ファイル保存なし）
-  const handleStartRecording = () => {
+  // =========================================
+  // 🎙️ 録音・オフレコ（一時ミュート）・再開・終了
+  // =========================================
+  const startRecognitionEngine = () => {
     const win = window as unknown as {
       SpeechRecognition?: SpeechRecognitionCtor;
       webkitSpeechRecognition?: SpeechRecognitionCtor;
@@ -614,10 +404,14 @@ export default function App() {
     const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SpeechRec) {
       alert(
-        'お使いのブラウザはリアルタイム文字起こしに対応していません。Google Chrome または Microsoft Edge をご利用ください。'
+        'お使いのブラウザはリアルタイム音声文字起こしに対応していません。Google Chrome または Microsoft Edge をご利用ください。'
       );
       return;
     }
+
+    // 既存のインスタンスがあれば一度止める
+    keepRecordingRef.current = false;
+    recognitionRef.current?.stop();
 
     const recognition = new SpeechRec();
     recognition.lang = 'ja-JP';
@@ -646,7 +440,7 @@ export default function App() {
       if (event.error === 'not-allowed') {
         alert('マイクの使用が許可されていません。アドレスバーからマイクを許可してください。');
         keepRecordingRef.current = false;
-        setIsRecording(false);
+        setRecordingState('idle');
         setInterimText('');
       }
     };
@@ -656,27 +450,37 @@ export default function App() {
         try {
           recognition.start();
         } catch {
-          setIsRecording(false);
+          keepRecordingRef.current = false;
+          setRecordingState('idle');
         }
       } else {
-        setIsRecording(false);
         setInterimText('');
       }
     };
 
     recognitionRef.current = recognition;
     keepRecordingRef.current = true;
-    setIsRecording(true);
+    setRecordingState('recording');
     recognition.start();
+  };
+
+  const handleMuteRecording = () => {
+    keepRecordingRef.current = false;
+    recognitionRef.current?.stop();
+    setInterimText('');
+    setRecordingState('muted');
   };
 
   const handleStopRecording = () => {
     keepRecordingRef.current = false;
     recognitionRef.current?.stop();
-    setIsRecording(false);
     setInterimText('');
+    setRecordingState('idle');
   };
 
+  // =========================================
+  // 🤖 AI要約（話者名なし・ミュート欠落ありでも文脈補完）
+  // =========================================
   const getTargetMemberInfo = () => {
     const found = members.find((m) => m.id === selectedMemberId);
     if (found) {
@@ -719,30 +523,93 @@ export default function App() {
       return;
     }
     if (!rawMemo.trim() && !transcript.trim()) {
-      alert('ざっくりメモ、または会話ログを入力してください（メモだけでも要約できます）。');
+      alert('ざっくりメモ、または会話ログを入力してください。');
       return;
     }
 
-    if (isRecording) {
-      handleStopRecording();
+    // 録音中なら一時ミュートに切り替えてから要約する
+    if (recordingState === 'recording') {
+      handleMuteRecording();
     }
 
     summaryCancelledRef.current = false;
     setIsSummarizing(true);
 
     try {
-      const result = await requestAISummaryWithFallback({
-        memberName: target.name,
-        department: target.department,
-        rawMemo,
-        transcript,
-        onAbortController: (c) => {
-          abortSummaryRef.current = c;
-        },
-        isCancelled: () => summaryCancelledRef.current,
-      });
-      if (result && !summaryCancelledRef.current) {
-        applySummaryDraft(result);
+      if (GEMINI_API_KEY) {
+        const prompt = `あなたはマネジメント支援AIです。以下の1on1面談の「ざっくりメモ」と「会話ログ」を分析し、面談記録と、部長側・対象部員側それぞれのネクストアクションを構造化JSONのみで出力してください。
+
+※会話ログには話者ラベルがない場合や、オフレコ（一時ミュート）により途中が省略されている場合があります。発言の文脈および「ざっくりメモ」から双方の意図を自然に補完して要約してください。
+
+【対象部員】${target.name}（${target.department}）
+【ざっくりメモ】
+${rawMemo || 'なし'}
+【会話ログ】
+${transcript || 'なし'}
+
+【出力JSON形式】
+{
+  "overview": "面談全体の簡潔な要約（1〜2文）",
+  "issues": "現状の課題",
+  "background": "課題の背景・要因",
+  "direction": "解決に向けた方向性・サポート方針",
+  "managerActions": ["部長側が取り組むネクストアクション1", "部長側アクション2"],
+  "memberActions": ["対象部員本人が取り組むネクストアクション1", "部員側アクション2"],
+  "riskLevel": "通常 または 要注意 または 高リスク"
+}`;
+
+        const models = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+        for (const modelName of models) {
+          if (summaryCancelledRef.current) return;
+          const controller = new AbortController();
+          abortSummaryRef.current = controller;
+          const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+          try {
+            const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${GEMINI_API_KEY}`;
+            const response = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: controller.signal,
+              body: JSON.stringify({
+                contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                generationConfig: { responseMimeType: 'application/json' },
+              }),
+            });
+            clearTimeout(timeoutId);
+
+            if (!response.ok) continue;
+
+            const data = await response.json();
+            const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+            const parsed = JSON.parse(
+              rawText.replace(/```json\n?|\n?```/g, '').trim()
+            ) as Partial<AISummaryResult>;
+            const normalized: AISummaryResult = {
+              overview: parsed.overview || '',
+              issues: parsed.issues || '',
+              background: parsed.background || '',
+              direction: parsed.direction || '',
+              managerActions: Array.isArray(parsed.managerActions) ? parsed.managerActions : [],
+              memberActions: Array.isArray(parsed.memberActions) ? parsed.memberActions : [],
+              riskLevel:
+                parsed.riskLevel === '高リスク' || parsed.riskLevel === '要注意'
+                  ? parsed.riskLevel
+                  : '通常',
+            };
+            if (!summaryCancelledRef.current) {
+              applySummaryDraft(normalized);
+            }
+            return;
+          } catch {
+            clearTimeout(timeoutId);
+            if (summaryCancelledRef.current) return;
+          }
+        }
+      }
+
+      if (!summaryCancelledRef.current) {
+        applySummaryDraft(buildFallbackSummary(target.name, rawMemo, transcript));
       }
     } finally {
       if (!summaryCancelledRef.current) {
@@ -751,6 +618,9 @@ export default function App() {
     }
   };
 
+  // =========================================
+  // 💾 1on1新規保存
+  // =========================================
   const handleSaveOneOnOne = async () => {
     if (!user) return;
     const target = getTargetMemberInfo();
@@ -759,7 +629,7 @@ export default function App() {
       return;
     }
 
-    if (isRecording) {
+    if (recordingState !== 'idle') {
       handleStopRecording();
     }
 
@@ -847,9 +717,8 @@ export default function App() {
       setSelectedMemberActions([]);
 
       alert(
-        `✅ ${target.name}さんの1on1ログを保存しました！` +
-          (omitTranscriptOnSave ? '\n（プライバシー設定により会話ログ原文は破棄しました）' : '') +
-          `\n🔒 部長用 ${managerItemsToSave.length}件 ／ 対象者用 ${memberItemsToSave.length}件を専用ボードへ登録しました。`
+        `✅ ${target.name}さんの1on1ログを保存しました！\n` +
+          `🔒 部長用 ${managerItemsToSave.length}件 ／ 対象者用 ${memberItemsToSave.length}件を専用ボードへ登録しました。`
       );
       setActiveTab('overview');
     } catch {
@@ -859,6 +728,106 @@ export default function App() {
     }
   };
 
+  // =========================================
+  // ✏️ 保存済み1on1ログのあとから編集（部署・メール・要約など）
+  // =========================================
+  const openLogModal = (log: OneOnOneLog) => {
+    setSelectedLogId(log.id);
+    setIsEditingLog(false);
+    setEditLogForm(null);
+  };
+
+  const startEditLog = (log: OneOnOneLog) => {
+    const managerList = log.aiSummary?.managerActions ?? log.aiSummary?.nextActions ?? [];
+    const memberList = log.aiSummary?.memberActions ?? [];
+    setEditLogForm({
+      meetingDate: log.meetingDate || getTodayISO(),
+      memberName: log.memberName || '',
+      memberEmail: log.memberEmail || '',
+      department: log.department || '',
+      rawMemo: log.rawMemo || '',
+      privateMemo: log.privateMemo || '',
+      transcript: log.transcript || '',
+      docUrl: log.docUrl || '',
+      overview: log.aiSummary?.overview || '',
+      issues: log.aiSummary?.issues || '',
+      background: log.aiSummary?.background || '',
+      direction: log.aiSummary?.direction || '',
+      riskLevel: log.aiSummary?.riskLevel || '通常',
+      managerActionsText: managerList.join('\n'),
+      memberActionsText: memberList.join('\n'),
+    });
+    setIsEditingLog(true);
+  };
+
+  const handleSaveLogEdit = async (log: OneOnOneLog) => {
+    if (!editLogForm) return;
+    const nextName = editLogForm.memberName.trim();
+    const nextEmail = editLogForm.memberEmail.trim().toLowerCase();
+    const nextDept = editLogForm.department.trim() || '未設定';
+
+    if (!nextName || !nextEmail) {
+      alert('対象部員の氏名とメールアドレスは必須です。');
+      return;
+    }
+
+    setIsSavingLogEdit(true);
+    try {
+      const updatedManagerActions = editLogForm.managerActionsText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const updatedMemberActions = editLogForm.memberActionsText
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      await updateDoc(doc(db, 'oneOnOneLogs', log.id), {
+        meetingDate: editLogForm.meetingDate,
+        memberName: nextName,
+        memberEmail: nextEmail,
+        department: nextDept,
+        rawMemo: editLogForm.rawMemo.trim(),
+        privateMemo: editLogForm.privateMemo.trim(),
+        transcript: editLogForm.transcript.trim(),
+        docUrl: editLogForm.docUrl.trim(),
+        aiSummary: {
+          overview: editLogForm.overview.trim(),
+          issues: editLogForm.issues.trim(),
+          background: editLogForm.background.trim(),
+          direction: editLogForm.direction.trim(),
+          riskLevel: editLogForm.riskLevel,
+          managerActions: updatedManagerActions,
+          memberActions: updatedMemberActions,
+        },
+      });
+
+      // 部署・メールアドレス・氏名・面談日が変わった場合、紐づく課題カードも連動更新
+      const linkedActions = actions.filter((a) => a.logId === log.id);
+      if (linkedActions.length > 0) {
+        await Promise.all(
+          linkedActions.map((a) =>
+            updateDoc(doc(db, 'oneOnOneActions', a.id), {
+              memberName: nextName,
+              memberEmail: nextEmail,
+              department: nextDept,
+              meetingDate: editLogForm.meetingDate,
+            })
+          )
+        );
+      }
+
+      setIsEditingLog(false);
+      setEditLogForm(null);
+      alert('✅ 1on1記録を更新しました！');
+    } catch {
+      alert('更新に失敗しました。');
+    } finally {
+      setIsSavingLogEdit(false);
+    }
+  };
+
+  // 課題ボード・マスタ操作
   const handleChangeActionStatus = async (item: ActionItem, nextStatus: ActionStatus) => {
     if (item.status === nextStatus) return;
     const actor = user?.displayName || '担当者';
@@ -915,7 +884,10 @@ export default function App() {
   const handleDeleteLog = async (log: OneOnOneLog) => {
     if (!confirm(`${log.meetingDate} の「${log.memberName}」の1on1ログを削除しますか？`)) return;
     await deleteDoc(doc(db, 'oneOnOneLogs', log.id));
-    if (selectedLogId === log.id) closeLogModal();
+    if (selectedLogId === log.id) {
+      setSelectedLogId(null);
+      setIsEditingLog(false);
+    }
   };
 
   const handleDeleteAction = async (item: ActionItem) => {
@@ -980,7 +952,7 @@ export default function App() {
             1on1 Log AI
           </h1>
           <p className="text-slate-500 text-xs mb-6 leading-relaxed">
-            ハンズフリー文字起こし＆AI要約で1on1を資産に。<br />
+            リアルタイム文字起こし＆AI要約で1on1を資産に。<br />
             記録した部長と本人だけのセキュアな面談管理
           </p>
           <button
@@ -1032,6 +1004,7 @@ export default function App() {
     if (!q) return true;
     const hay = [
       l.memberName,
+      l.memberEmail,
       l.department,
       l.rawMemo,
       l.aiSummary?.overview || '',
@@ -1068,7 +1041,7 @@ export default function App() {
   const selectedAction = visibleActions.find((a) => a.id === selectedActionId) || null;
 
   const currentTargetName =
-    members.find((m) => m.id === selectedMemberId)?.name || manualMemberName.trim() || '部員';
+    members.find((m) => m.id === selectedMemberId)?.name || manualMemberName.trim() || '対象部員';
 
   const boardColumns: {
     key: ActionStatus;
@@ -1108,14 +1081,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 font-sans text-slate-800 flex flex-col text-left [color-scheme:light]">
-      {/* 部署名サジェスト用datalist */}
-      <datalist id="department-suggestions">
-        {allDepartments.map((d) => (
-          <option key={d} value={d} />
-        ))}
-      </datalist>
-
-      {/* スリムヘッダー */}
+      {/* ヘッダー */}
       <header className="bg-white/95 backdrop-blur-sm border-b border-slate-200/80 sticky top-0 z-30">
         <div className="max-w-5xl mx-auto px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -1143,13 +1109,21 @@ export default function App() {
             </button>
             <button
               onClick={() => setActiveTab('record')}
-              className={`px-3 py-1.5 rounded-lg font-bold text-xs transition-all ${
+              className={`px-3 py-1.5 rounded-lg font-bold text-xs transition-all flex items-center gap-1.5 ${
                 activeTab === 'record'
                   ? 'bg-white text-emerald-700 shadow-sm'
                   : 'text-slate-500 hover:text-slate-800'
               }`}
             >
               🎙️ 1on1を記録
+              {recordingState === 'recording' && (
+                <span className="w-2 h-2 bg-rose-500 rounded-full animate-ping" />
+              )}
+              {recordingState === 'muted' && (
+                <span className="text-[10px] bg-amber-100 text-amber-800 px-1.5 rounded">
+                  ミュート
+                </span>
+              )}
             </button>
             <button
               onClick={() => setActiveTab('board')}
@@ -1327,11 +1301,17 @@ export default function App() {
               )}
             </div>
 
+            {/* 1on1ログ履歴 */}
             <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="font-bold text-xs md:text-sm text-slate-900">
-                  🗂️ 1on1ログ履歴（{filteredLogs.length}件）
-                </h3>
+                <div>
+                  <h3 className="font-bold text-xs md:text-sm text-slate-900">
+                    🗂️ 1on1ログ履歴（{filteredLogs.length}件）
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    ※クリックで詳細表示・あとから部署やメールアドレス等の編集も可能
+                  </p>
+                </div>
                 <div className="relative w-full sm:w-60">
                   <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs">
                     🔍
@@ -1340,7 +1320,7 @@ export default function App() {
                     type="text"
                     value={overviewSearch}
                     onChange={(e) => setOverviewSearch(e.target.value)}
-                    placeholder="氏名・部署・キーワード検索..."
+                    placeholder="氏名・メール・課題で検索..."
                     className="w-full bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-xl pl-8 pr-3 py-1.5 text-xs outline-none focus:border-emerald-500"
                   />
                 </div>
@@ -1357,7 +1337,7 @@ export default function App() {
                     return (
                       <div
                         key={log.id}
-                        onClick={() => openLogModal(log, false)}
+                        onClick={() => openLogModal(log)}
                         className="cursor-pointer py-3 px-2 hover:bg-slate-50 rounded-xl transition-colors space-y-1"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1388,9 +1368,10 @@ export default function App() {
                                 <button
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    openLogModal(log, true);
+                                    openLogModal(log);
+                                    startEditLog(log);
                                   }}
-                                  className="text-[11px] text-emerald-700 hover:bg-emerald-50 border border-emerald-200 font-bold px-2 py-0.5 rounded"
+                                  className="text-[11px] text-emerald-700 hover:bg-emerald-50 font-bold px-2 py-0.5 rounded border border-emerald-200"
                                 >
                                   編集
                                 </button>
@@ -1420,16 +1401,16 @@ export default function App() {
         )}
 
         {/* =========================================
-            【2】1on1記録（ハンズフリー文字起こし ＆ メモのみ両対応）
+            【2】1on1記録（オフレコ一時ミュート対応・話者切替なし）
         ========================================= */}
         {activeTab === 'record' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-            {/* 左カラム：入力＆ハンズフリー文字起こし */}
+            {/* 左カラム：入力＆録音 */}
             <div className="bg-white p-4 md:p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-3.5">
               <div>
                 <h2 className="text-base font-black text-slate-900">🎙️ 1on1を記録する</h2>
                 <p className="text-[11px] text-slate-500">
-                  「ざっくりメモのみ」「ハンズフリー文字起こし」「ログ貼り付け」のどれでも要約できます
+                  話者切り替え不要。センシティブな話題のときはいつでも「オフレコ（一時ミュート）」にできます
                 </p>
               </div>
 
@@ -1480,7 +1461,6 @@ export default function App() {
                   />
                   <input
                     type="text"
-                    list="department-suggestions"
                     placeholder="部署名"
                     value={manualDepartment}
                     onChange={(e) => setManualDepartment(e.target.value)}
@@ -1489,13 +1469,119 @@ export default function App() {
                 </div>
               )}
 
+              {/* 録音コントロールパネル（大きく押しやすい3状態UI） */}
+              <div
+                className={`p-3 rounded-xl border transition-all space-y-2 ${
+                  recordingState === 'recording'
+                    ? 'bg-rose-50/80 border-rose-300'
+                    : recordingState === 'muted'
+                    ? 'bg-amber-50/80 border-amber-300'
+                    : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    {recordingState === 'idle' && (
+                      <span className="text-xs font-bold text-slate-700">
+                        🎙️ 音声文字起こし（待機中）
+                      </span>
+                    )}
+                    {recordingState === 'recording' && (
+                      <span className="text-xs font-extrabold text-rose-700 flex items-center gap-1.5">
+                        <span className="w-2.5 h-2.5 bg-rose-600 rounded-full animate-ping" />
+                        録音・文字起こし中
+                      </span>
+                    )}
+                    {recordingState === 'muted' && (
+                      <span className="text-xs font-extrabold text-amber-800 flex items-center gap-1.5">
+                        🔇 オフレコ（一時ミュート中）
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {recordingState === 'idle' && (
+                      <button
+                        type="button"
+                        onClick={startRecognitionEngine}
+                        className="bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold px-3.5 py-1.5 rounded-lg shadow-sm transition-all active:scale-95"
+                      >
+                        🎙️ 録音開始
+                      </button>
+                    )}
+
+                    {recordingState === 'recording' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleMuteRecording}
+                          className="bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm transition-all"
+                        >
+                          ⏸ オフレコ（一時ミュート）
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleStopRecording}
+                          className="bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold px-3 py-1.5 rounded-lg"
+                        >
+                          ⏹ 終了
+                        </button>
+                      </>
+                    )}
+
+                    {recordingState === 'muted' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={startRecognitionEngine}
+                          className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm transition-all"
+                        >
+                          🎙️ 録音を再開
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleStopRecording}
+                          className="bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold px-3 py-1.5 rounded-lg"
+                        >
+                          ⏹ 終了
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {recordingState === 'recording' && (
+                  <p className="text-[11px] text-rose-700 truncate">
+                    {interimText || 'マイク聞き取り中...（オフレコにしたい時は一時ミュートを押してください）'}
+                  </p>
+                )}
+                {recordingState === 'muted' && (
+                  <p className="text-[11px] text-amber-800">
+                    マイクを停止しています。この間の会話は一切記録されません（再開すると続きから追記されます）。
+                  </p>
+                )}
+              </div>
+
               <div>
                 <label className="text-[11px] font-bold text-slate-700 block mb-1">
-                  ✏️ ざっくりメモ（録音を使わない場合はここだけでもOK）
+                  🗣️ 会話ログ（自動文字起こし ／ Meet等のテキスト貼り付け）
+                </label>
+                <textarea
+                  rows={5}
+                  placeholder="録音するとここに自動で追記されます。ミュート中に話した内容で要約に含めたい結論だけ下の「ざっくりメモ」に添えると綺麗にまとまります。"
+                  value={transcript}
+                  onChange={(e) => setTranscript(e.target.value)}
+                  className="w-full bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-xl px-3 py-2 text-xs leading-relaxed outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                  ✏️ ざっくりメモ（要点・ミュート箇所の補足ヒント）
                 </label>
                 <textarea
                   rows={2}
-                  placeholder="例：現在の担当業務と強みのギャップに悩んでいる。配置や業務配分の見直しを検討。"
+                  placeholder="例：現在の担当業務と強みのギャップに悩んでいる。来月以降の業務配分の見直しを検討。"
                   value={rawMemo}
                   onChange={(e) => setRawMemo(e.target.value)}
                   className="w-full bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-xl px-3 py-2 text-xs outline-none focus:border-emerald-500"
@@ -1504,85 +1590,24 @@ export default function App() {
 
               <div className="bg-slate-100/80 p-3 rounded-xl border border-slate-200">
                 <label className="text-[11px] font-bold text-slate-800 block mb-1">
-                  🔒 部長専用・非公開メモ（対象者には非表示）
+                  🔒 部長専用・非公開メモ（AI要約には渡されず、対象者にも非表示）
                 </label>
                 <textarea
                   rows={2}
-                  placeholder="例：引き留め優先。来週人事と調整する。"
+                  placeholder="例：オフレコ相談あり。引き留め最優先で来週人事部長と調整する。"
                   value={privateMemo}
                   onChange={(e) => setPrivateMemo(e.target.value)}
                   className="w-full bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-lg px-3 py-1.5 text-xs outline-none focus:border-slate-500"
                 />
               </div>
 
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-700 block">
-                      🗣️ 会話ログ（任意・話者切替不要）
-                    </label>
-                    <span className="text-[10px] text-slate-400">
-                      ※音声データ自体は録音・保存されず、その場でテキスト化のみ行います
-                    </span>
-                  </div>
-                  {!isRecording ? (
-                    <button
-                      type="button"
-                      onClick={handleStartRecording}
-                      className="bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold px-3.5 py-1.5 rounded-xl shadow-sm transition-all shrink-0"
-                    >
-                      🎙️ ハンズフリー文字起こし開始
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={handleStopRecording}
-                      className="bg-slate-900 text-white text-xs font-bold px-3.5 py-1.5 rounded-xl animate-pulse shrink-0"
-                    >
-                      ⏹ 文字起こしを停止
-                    </button>
-                  )}
-                </div>
-
-                {isRecording && (
-                  <div className="bg-rose-50 border border-rose-200 text-rose-800 text-[11px] px-3 py-2 rounded-lg flex items-center gap-2">
-                    <span className="w-2 h-2 bg-rose-500 rounded-full animate-ping shrink-0" />
-                    <span className="font-bold shrink-0">ハンズフリー聞き取り中：</span>
-                    <span className="truncate">
-                      {interimText || 'そのままお話しください（操作不要）'}
-                    </span>
-                  </div>
-                )}
-
-                <textarea
-                  rows={5}
-                  placeholder="開始ボタンを押して放置するだけで自動入力されます（オンライン会議の文字起こし貼り付けや、空欄のままメモだけで要約も可）。"
-                  value={transcript}
-                  onChange={(e) => setTranscript(e.target.value)}
-                  className="w-full bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-xl px-3 py-2 text-xs leading-relaxed outline-none focus:border-emerald-500"
-                />
-
-                {/* センシティブ配慮オプション */}
-                <label className="flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-2 rounded-xl cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={omitTranscriptOnSave}
-                    onChange={(e) => setOmitTranscriptOnSave(e.target.checked)}
-                    className="w-3.5 h-3.5 accent-emerald-600"
-                  />
-                  <span className="text-[11px] font-bold text-slate-700">
-                    🔒 センシティブ配慮：AI要約の作成にだけ使い、保存時は会話ログ原文を残さない
-                  </span>
-                </label>
-
-                <input
-                  type="url"
-                  placeholder="元ドキュメントURL（任意）"
-                  value={docUrl}
-                  onChange={(e) => setDocUrl(e.target.value)}
-                  className="w-full bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-lg px-3 py-1.5 text-xs outline-none focus:border-emerald-500"
-                />
-              </div>
+              <input
+                type="url"
+                placeholder="元ドキュメントURL（任意）"
+                value={docUrl}
+                onChange={(e) => setDocUrl(e.target.value)}
+                className="w-full bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-lg px-3 py-1.5 text-xs outline-none focus:border-emerald-500"
+              />
 
               {!isSummarizing ? (
                 <button
@@ -1621,7 +1646,7 @@ export default function App() {
                 <div>
                   <h3 className="text-base font-black text-slate-900">📄 要約・課題プレビュー</h3>
                   <p className="text-[11px] text-slate-500">
-                    保存後もログ一覧の「編集」からいつでも修正できます
+                    部長用・対象者用アクションはお互い非公開で登録されます
                   </p>
                 </div>
                 {summaryDraft && (
@@ -1648,7 +1673,7 @@ export default function App() {
                 <div className="text-center py-16 border border-dashed border-slate-200 rounded-xl space-y-1.5">
                   <p className="text-3xl">🤖</p>
                   <p className="text-xs font-bold text-slate-600">
-                    左側のメモや文字起こしから要約ボタンを押してください
+                    左側の録音ログやメモから要約ボタンを押してください
                   </p>
                 </div>
               ) : (
@@ -1800,6 +1825,19 @@ export default function App() {
                     ))}
                   </div>
 
+                  {/* センシティブ面談向け：全文を残さないオプション */}
+                  <label className="flex items-center gap-2 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={omitTranscriptOnSave}
+                      onChange={(e) => setOmitTranscriptOnSave(e.target.checked)}
+                      className="w-3.5 h-3.5 accent-emerald-600"
+                    />
+                    <span className="text-[11px] font-bold text-slate-700">
+                      会話ログ全文はDBに保存せず、AI要約と課題のみ残す（センシティブ面談向け）
+                    </span>
+                  </label>
+
                   <button
                     type="button"
                     onClick={handleSaveOneOnOne}
@@ -1815,7 +1853,7 @@ export default function App() {
         )}
 
         {/* =========================================
-            【3】課題ボード（タイトル・名前・日付のみのスリム表示）
+            【3】課題ボード（タイトル・名前・日付のみ）
         ========================================= */}
         {activeTab === 'board' && (
           <div className="space-y-4">
@@ -1991,7 +2029,6 @@ export default function App() {
                   <label className="text-[11px] font-bold text-slate-600 block mb-1">部署名</label>
                   <input
                     type="text"
-                    list="department-suggestions"
                     placeholder="例：営業部"
                     value={newMemberDept}
                     onChange={(e) => setNewMemberDept(e.target.value)}
@@ -2037,4 +2074,698 @@ export default function App() {
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                               <input
                                 type="text"
-                                placeholder
+                                placeholder="氏名"
+                                value={editMemberForm.name}
+                                onChange={(e) =>
+                                  setEditMemberForm({ ...editMemberForm, name: e.target.value })
+                                }
+                                className="bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-1.5 text-xs outline-none focus:border-emerald-500"
+                              />
+                              <input
+                                type="email"
+                                placeholder="メールアドレス"
+                                value={editMemberForm.email}
+                                onChange={(e) =>
+                                  setEditMemberForm({ ...editMemberForm, email: e.target.value })
+                                }
+                                className="bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-1.5 text-xs outline-none focus:border-emerald-500"
+                              />
+                              <input
+                                type="text"
+                                placeholder="部署名"
+                                value={editMemberForm.department}
+                                onChange={(e) =>
+                                  setEditMemberForm({
+                                    ...editMemberForm,
+                                    department: e.target.value,
+                                  })
+                                }
+                                className="bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-1.5 text-xs outline-none focus:border-emerald-500"
+                              />
+                              <select
+                                value={editMemberForm.role}
+                                onChange={(e) =>
+                                  setEditMemberForm({
+                                    ...editMemberForm,
+                                    role: e.target.value as MemberRole,
+                                  })
+                                }
+                                className="bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-1.5 text-xs outline-none focus:border-emerald-500"
+                              >
+                                <option value="部員">部員</option>
+                                <option value="部長">部長</option>
+                              </select>
+                            </div>
+                            <div className="flex justify-end gap-2">
+                              <button
+                                onClick={() => setEditingMemberId(null)}
+                                className="text-xs font-bold text-slate-600 bg-white border border-slate-200 px-3 py-1 rounded-lg"
+                              >
+                                キャンセル
+                              </button>
+                              <button
+                                onClick={() => handleSaveEditMember(m.id)}
+                                className="text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 px-3.5 py-1 rounded-lg"
+                              >
+                                保存
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div
+                          key={m.id}
+                          className="px-3.5 py-2.5 bg-white flex flex-wrap items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-bold text-slate-900">{m.name}</span>
+                            <span className="bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full font-bold text-[11px]">
+                              {m.department}
+                            </span>
+                            <span className="bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-full font-bold text-[11px]">
+                              {m.role}
+                            </span>
+                            <span className="text-slate-500">{m.email}</span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              onClick={() => startEditMember(m)}
+                              className="text-emerald-700 hover:bg-emerald-50 font-bold px-2 py-0.5 rounded border border-emerald-200 text-[11px]"
+                            >
+                              編集
+                            </button>
+                            <button
+                              onClick={async () => {
+                                if (confirm(`${m.name}さんをマスタから削除しますか？`)) {
+                                  await deleteDoc(doc(db, 'members', m.id));
+                                }
+                              }}
+                              className="text-red-500 hover:bg-red-50 font-bold px-2 py-0.5 rounded text-[11px]"
+                            >
+                              削除
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* =========================================
+          【モーダル1】1on1ログ詳細 ＆ あとから編集モーダル
+      ========================================= */}
+      {selectedLog && (() => {
+        const isManagerViewer = selectedLog.managerEmail.toLowerCase() === userEmail;
+        const isMemberViewer = selectedLog.memberEmail.toLowerCase() === userEmail;
+        const managerList =
+          selectedLog.aiSummary?.managerActions ?? selectedLog.aiSummary?.nextActions ?? [];
+        const memberList = selectedLog.aiSummary?.memberActions ?? [];
+
+        return (
+          <div
+            onClick={() => {
+              setSelectedLogId(null);
+              setIsEditingLog(false);
+            }}
+            className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4 text-left"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-xl w-full max-h-[88vh] flex flex-col overflow-hidden"
+            >
+              {/* モーダルヘッダー */}
+              <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-start justify-between gap-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                    <span className="text-[11px] font-bold bg-slate-200 text-slate-700 px-2 py-0.5 rounded-full">
+                      {selectedLog.meetingDate}
+                    </span>
+                    <span className="text-[11px] font-bold bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-full">
+                      {selectedLog.department}
+                    </span>
+                    <span
+                      className={`text-[11px] font-bold px-2 py-0.5 rounded-full border ${riskBadgeStyle(
+                        selectedLog.aiSummary?.riskLevel
+                      )}`}
+                    >
+                      {selectedLog.aiSummary?.riskLevel || '通常'}
+                    </span>
+                  </div>
+                  <h3 className="text-base font-black text-slate-900">
+                    👤 {selectedLog.memberName} さんの1on1記録
+                  </h3>
+                  <p className="text-[11px] text-slate-400">{selectedLog.memberEmail}</p>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {isManagerViewer && !isEditingLog && (
+                    <button
+                      onClick={() => startEditLog(selectedLog)}
+                      className="text-xs font-bold text-emerald-700 bg-white hover:bg-emerald-50 border border-emerald-300 px-3 py-1 rounded-lg"
+                    >
+                      ✏️ 編集
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      setSelectedLogId(null);
+                      setIsEditingLog(false);
+                    }}
+                    className="w-7 h-7 rounded-full bg-white border border-slate-200 text-slate-500 font-bold text-xs"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+
+              {/* 編集モード */}
+              {isEditingLog && editLogForm ? (
+                <div className="flex-1 overflow-y-auto p-5 space-y-3 text-xs">
+                  <div className="bg-emerald-50/50 border border-emerald-200 p-3 rounded-xl space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-emerald-900">
+                        基本情報（部署・メールアドレス・面談日）
+                      </span>
+                      {members.length > 0 && (
+                        <select
+                          defaultValue=""
+                          onChange={(e) => {
+                            const m = members.find((item) => item.id === e.target.value);
+                            if (m) {
+                              setEditLogForm({
+                                ...editLogForm,
+                                memberName: m.name,
+                                memberEmail: m.email,
+                                department: m.department,
+                              });
+                            }
+                          }}
+                          className="bg-white text-slate-800 border border-emerald-300 rounded-lg px-2 py-1 text-[11px] outline-none"
+                        >
+                          <option value="">マスタから自動入力...</option>
+                          {members.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name}（{m.department}）
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div>
+                        <label className="text-[10px] font-bold text-slate-600 block mb-0.5">
+                          対象部員 氏名
+                        </label>
+                        <input
+                          type="text"
+                          value={editLogForm.memberName}
+                          onChange={(e) =>
+                            setEditLogForm({ ...editLogForm, memberName: e.target.value })
+                          }
+                          className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-2.5 py-1.5 outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold text-slate-600 block mb-0.5">
+                          部員メールアドレス
+                        </label>
+                        <input
+                          type="email"
+                          value={editLogForm.memberEmail}
+                          onChange={(e) =>
+                            setEditLogForm({ ...editLogForm, memberEmail: e.target.value })
+                          }
+                          className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-2.5 py-1.5 outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold text-slate-600 block mb-0.5">
+                          部署名
+                        </label>
+                        <input
+                          type="text"
+                          value={editLogForm.department}
+                          onChange={(e) =>
+                            setEditLogForm({ ...editLogForm, department: e.target.value })
+                          }
+                          className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-2.5 py-1.5 outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-600 block mb-0.5">
+                            面談日
+                          </label>
+                          <input
+                            type="date"
+                            value={editLogForm.meetingDate}
+                            onChange={(e) =>
+                              setEditLogForm({ ...editLogForm, meetingDate: e.target.value })
+                            }
+                            className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-2 py-1.5 outline-none focus:border-emerald-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-bold text-slate-600 block mb-0.5">
+                            状態・リスク度
+                          </label>
+                          <select
+                            value={editLogForm.riskLevel}
+                            onChange={(e) =>
+                              setEditLogForm({
+                                ...editLogForm,
+                                riskLevel: e.target.value as RiskLevel,
+                              })
+                            }
+                            className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-2 py-1.5 outline-none focus:border-emerald-500"
+                          >
+                            <option value="通常">通常</option>
+                            <option value="要注意">要注意</option>
+                            <option value="高リスク">高リスク</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-700 block mb-0.5">
+                      🔒 部長専用メモ（対象者には非表示）
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={editLogForm.privateMemo}
+                      onChange={(e) =>
+                        setEditLogForm({ ...editLogForm, privateMemo: e.target.value })
+                      }
+                      className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-1.5 outline-none focus:border-slate-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-600 block mb-0.5">
+                      面談概要
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={editLogForm.overview}
+                      onChange={(e) =>
+                        setEditLogForm({ ...editLogForm, overview: e.target.value })
+                      }
+                      className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-1.5 outline-none focus:border-emerald-500"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-600 block mb-0.5">
+                        現状の課題
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={editLogForm.issues}
+                        onChange={(e) =>
+                          setEditLogForm({ ...editLogForm, issues: e.target.value })
+                        }
+                        className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-1.5 outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-600 block mb-0.5">
+                        背景
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={editLogForm.background}
+                        onChange={(e) =>
+                          setEditLogForm({ ...editLogForm, background: e.target.value })
+                        }
+                        className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-1.5 outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-600 block mb-0.5">
+                      解決に向けた方向性
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={editLogForm.direction}
+                      onChange={(e) =>
+                        setEditLogForm({ ...editLogForm, direction: e.target.value })
+                      }
+                      className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-1.5 outline-none focus:border-emerald-500"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[11px] font-bold text-slate-700 block mb-0.5">
+                        🔒 部長アクション（改行区切り）
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={editLogForm.managerActionsText}
+                        onChange={(e) =>
+                          setEditLogForm({
+                            ...editLogForm,
+                            managerActionsText: e.target.value,
+                          })
+                        }
+                        className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-2.5 py-1.5 outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-bold text-blue-800 block mb-0.5">
+                        👤 部員アクション（改行区切り）
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={editLogForm.memberActionsText}
+                        onChange={(e) =>
+                          setEditLogForm({
+                            ...editLogForm,
+                            memberActionsText: e.target.value,
+                          })
+                        }
+                        className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-2.5 py-1.5 outline-none focus:border-emerald-500"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-600 block mb-0.5">
+                      🗣️ 会話ログ全文（空にして保存すると全文を削除できます）
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={editLogForm.transcript}
+                      onChange={(e) =>
+                        setEditLogForm({ ...editLogForm, transcript: e.target.value })
+                      }
+                      className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-1.5 outline-none focus:border-emerald-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] font-bold text-slate-600 block mb-0.5">
+                      元ドキュメントURL
+                    </label>
+                    <input
+                      type="url"
+                      value={editLogForm.docUrl}
+                      onChange={(e) =>
+                        setEditLogForm({ ...editLogForm, docUrl: e.target.value })
+                      }
+                      className="w-full bg-white text-slate-900 border border-slate-300 rounded-lg px-3 py-1.5 outline-none focus:border-emerald-500"
+                    />
+                  </div>
+
+                  <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                    <button
+                      type="button"
+                      onClick={() => setIsEditingLog(false)}
+                      className="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 font-bold text-xs"
+                    >
+                      キャンセル
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSavingLogEdit}
+                      onClick={() => handleSaveLogEdit(selectedLog)}
+                      className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-bold text-xs shadow-sm"
+                    >
+                      {isSavingLogEdit ? '更新中...' : '✓ 変更を保存する'}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                /* 閲覧モード */
+                <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs md:text-sm">
+                  {isManagerViewer && selectedLog.privateMemo && (
+                    <div className="bg-slate-900 text-white p-3.5 rounded-xl space-y-1">
+                      <span className="text-[11px] font-bold text-amber-300 block">
+                        🔒 部長専用メモ（あなたにだけ表示）
+                      </span>
+                      <p className="text-xs leading-relaxed whitespace-pre-wrap">
+                        {selectedLog.privateMemo}
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="space-y-2.5 bg-emerald-50/40 p-3.5 rounded-xl border border-emerald-100">
+                    <h4 className="font-bold text-emerald-900 text-xs">🤖 AI要約：面談内容</h4>
+                    <p className="text-slate-800 leading-relaxed">
+                      {selectedLog.aiSummary?.overview}
+                    </p>
+                    <div className="text-xs space-y-1.5 text-slate-700 pt-2 border-t border-emerald-100">
+                      <p>
+                        <strong>・現状の課題：</strong>
+                        {selectedLog.aiSummary?.issues}
+                      </p>
+                      <p>
+                        <strong>・背景：</strong>
+                        {selectedLog.aiSummary?.background}
+                      </p>
+                      <p>
+                        <strong>・解決に向けた方向性：</strong>
+                        {selectedLog.aiSummary?.direction}
+                      </p>
+                    </div>
+                  </div>
+
+                  {isManagerViewer && managerList.length > 0 && (
+                    <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1">
+                      <h4 className="font-bold text-slate-900 text-xs">
+                        🔒 あなた（部長）のアクション
+                      </h4>
+                      <ul className="list-disc pl-5 text-xs text-slate-700 space-y-0.5">
+                        {managerList.map((a, i) => (
+                          <li key={i}>{a}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {isMemberViewer && memberList.length > 0 && (
+                    <div className="bg-blue-50/60 border border-blue-200 rounded-xl p-3.5 space-y-1">
+                      <h4 className="font-bold text-blue-900 text-xs">
+                        🔒 あなたのネクストアクション
+                      </h4>
+                      <ul className="list-disc pl-5 text-xs text-slate-700 space-y-0.5">
+                        {memberList.map((a, i) => (
+                          <li key={i}>{a}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {selectedLog.docUrl && (
+                    <div className="text-xs">
+                      <span className="font-bold text-slate-600">元ドキュメント：</span>
+                      <a
+                        href={selectedLog.docUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-emerald-700 underline break-all"
+                      >
+                        {selectedLog.docUrl}
+                      </a>
+                    </div>
+                  )}
+
+                  {selectedLog.transcript && (
+                    <div className="space-y-1.5">
+                      <h4 className="font-bold text-slate-800 text-xs">🗣️ 会話ログ</h4>
+                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1.5 max-h-60 overflow-y-auto">
+                        {selectedLog.transcript
+                          .split(/\r?\n/)
+                          .filter((line) => line.trim())
+                          .map((line, idx) => {
+                            const parsed = parseTranscriptLine(
+                              line,
+                              selectedLog.managerName,
+                              selectedLog.memberName
+                            );
+                            return (
+                              <div
+                                key={idx}
+                                className="text-xs leading-relaxed flex items-start gap-2"
+                              >
+                                {parsed.speaker && (
+                                  <span
+                                    className={`font-bold px-1.5 py-0.5 rounded shrink-0 text-[10px] ${
+                                      parsed.role === 'manager'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : parsed.role === 'member'
+                                        ? 'bg-blue-100 text-blue-800'
+                                        : 'bg-slate-200 text-slate-700'
+                                    }`}
+                                  >
+                                    {parsed.speaker}
+                                  </span>
+                                )}
+                                <span className="text-slate-700">{parsed.body}</span>
+                              </div>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* =========================================
+          【モーダル2】課題詳細・進捗変更・コメント履歴モーダル
+      ========================================= */}
+      {selectedAction && (
+        <div
+          onClick={() => setSelectedActionId(null)}
+          className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-50 flex items-center justify-center p-4 text-left"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full max-h-[85vh] flex flex-col overflow-hidden"
+          >
+            <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                  <span
+                    className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                      selectedAction.owner === '部長'
+                        ? 'bg-slate-800 text-white'
+                        : 'bg-blue-100 text-blue-700'
+                    }`}
+                  >
+                    🔒 {selectedAction.owner}専用
+                  </span>
+                  <span className="text-[11px] font-bold bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded-full">
+                    👤 {selectedAction.memberName}（{selectedAction.department}）
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    {formatTimestamp(selectedAction.createdAt)}
+                  </span>
+                </div>
+                <h3 className="text-base font-black text-slate-900">{selectedAction.title}</h3>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  onClick={() => handleDeleteAction(selectedAction)}
+                  className="text-xs text-red-500 hover:bg-red-50 font-bold px-2 py-1 rounded-lg"
+                >
+                  削除
+                </button>
+                <button
+                  onClick={() => setSelectedActionId(null)}
+                  className="w-7 h-7 rounded-full bg-white border border-slate-200 text-slate-500 font-bold text-xs"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-3.5">
+              <p className="text-xs text-slate-700 bg-slate-50 p-3 rounded-xl border border-slate-200/70">
+                {selectedAction.detail}
+              </p>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="border border-slate-200 rounded-xl p-2.5 space-y-1.5">
+                  <span className="text-[11px] font-bold text-slate-500 block">ステータス</span>
+                  <div className="flex flex-wrap gap-1">
+                    {(['未着手', '対応中', '完了'] as const).map((st) => (
+                      <button
+                        key={st}
+                        onClick={() => handleChangeActionStatus(selectedAction, st)}
+                        className={`text-xs font-bold px-2.5 py-1 rounded-lg ${
+                          selectedAction.status === st
+                            ? 'bg-slate-900 text-white'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="border border-slate-200 rounded-xl p-2.5 space-y-1.5">
+                  <span className="text-[11px] font-bold text-slate-500 block">優先度</span>
+                  <div className="flex gap-1">
+                    {(['通常', '急ぎ'] as const).map((p) => (
+                      <button
+                        key={p}
+                        onClick={() => handleChangeActionPriority(selectedAction, p)}
+                        className={`text-xs font-bold px-2.5 py-1 rounded-lg ${
+                          selectedAction.priority === p
+                            ? p === '急ぎ'
+                              ? 'bg-rose-600 text-white'
+                              : 'bg-slate-900 text-white'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        {p === '急ぎ' ? '🔥 急ぎ' : '通常'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <h4 className="text-xs font-bold text-slate-700">
+                  🕒 フォロー履歴（{selectedAction.history?.length || 0}件）
+                </h4>
+                {(selectedAction.history || []).map((h) => (
+                  <div
+                    key={h.id}
+                    className="p-2.5 rounded-xl border border-slate-200/80 bg-white text-xs"
+                  >
+                    <div className="flex justify-between text-[10px] text-slate-400 mb-0.5">
+                      <span className="font-bold text-slate-700">{h.actorName}</span>
+                      <span>{h.createdAtLabel}</span>
+                    </div>
+                    <p className="text-slate-700 whitespace-pre-wrap">{h.text}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="p-3.5 bg-slate-50 border-t border-slate-200 flex gap-2">
+              <input
+                type="text"
+                placeholder="進捗メモを入力..."
+                value={modalCommentText}
+                onChange={(e) => setModalCommentText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    handleAddActionComment(selectedAction);
+                  }
+                }}
+                className="flex-1 bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-xl px-3 py-2 text-xs outline-none focus:border-emerald-500"
+              />
+              <button
+                onClick={() => handleAddActionComment(selectedAction)}
+                disabled={isPostingComment || !modalCommentText.trim()}
+                className="bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-bold px-4 py-2 rounded-xl text-xs shrink-0"
+              >
+                投稿
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
