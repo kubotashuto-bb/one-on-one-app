@@ -11,12 +11,21 @@ import {
   deleteDoc,
   arrayUnion,
 } from 'firebase/firestore';
-import { signInWithPopup, signOut, onAuthStateChanged, type User } from 'firebase/auth';
+import {
+  signInWithPopup,
+  signOut,
+  onAuthStateChanged,
+  GoogleAuthProvider,
+  type User,
+} from 'firebase/auth';
 import { db, auth, provider } from './firebase';
 
 const GEMINI_API_KEY = (import.meta.env.VITE_GEMINI_API_KEY || '')
   .replace(/['"`\s]/g, '')
   .trim();
+
+const GDOCS_TOKEN_STORAGE_KEY = 'one_on_one_gdocs_token';
+const GDOCS_TOKEN_EXPIRY_KEY = 'one_on_one_gdocs_token_exp';
 
 type RiskLevel = '通常' | '要注意' | '高リスク';
 type ActionStatus = '未着手' | '対応中' | '完了';
@@ -130,6 +139,33 @@ interface BrowserSpeechRecognition {
 
 type SpeechRecognitionCtor = new () => BrowserSpeechRecognition;
 
+// Google Docs API レスポンス型定義
+interface GoogleDocStructuralElement {
+  paragraph?: {
+    elements?: Array<{ textRun?: { content?: string } }>;
+  };
+  table?: {
+    tableRows?: Array<{
+      tableCells?: Array<{ content?: GoogleDocStructuralElement[] }>;
+    }>;
+  };
+  tableOfContents?: {
+    content?: GoogleDocStructuralElement[];
+  };
+}
+
+interface GoogleDocTab {
+  tabProperties?: { title?: string };
+  documentTab?: { body?: { content?: GoogleDocStructuralElement[] } };
+  childTabs?: GoogleDocTab[];
+}
+
+interface GoogleDocResponse {
+  title?: string;
+  body?: { content?: GoogleDocStructuralElement[] };
+  tabs?: GoogleDocTab[];
+}
+
 const getTodayISO = () => {
   const d = new Date();
   const y = d.getFullYear();
@@ -173,7 +209,82 @@ const formatActionShortDate = (item: ActionItem) => {
   return '今日';
 };
 
-// Meet等の文字起こし貼り付け時に「話者名：発言」があれば色分けし、なければ通常テキストとして表示
+// GoogleドキュメントのURLからドキュメントIDを抽出
+const extractDocIdFromUrl = (url: string): string | null => {
+  const trimmed = url.trim();
+  const pathMatch = trimmed.match(/\/document\/d\/([a-zA-Z0-9_-]+)/);
+  if (pathMatch?.[1]) return pathMatch[1];
+  const idParamMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+  if (idParamMatch?.[1]) return idParamMatch[1];
+  return null;
+};
+
+// Google Docs APIの構造化データ（段落・表・複数タブ）からプレーンテキストを抽出
+const extractTextFromElements = (elements?: GoogleDocStructuralElement[]): string => {
+  if (!Array.isArray(elements)) return '';
+  const chunks: string[] = [];
+
+  for (const el of elements) {
+    if (el.paragraph?.elements) {
+      const line = el.paragraph.elements
+        .map((p) => p.textRun?.content || '')
+        .join('')
+        .replace(/\u000b/g, '\n');
+      chunks.push(line);
+    } else if (el.table?.tableRows) {
+      for (const row of el.table.tableRows) {
+        const rowCells = (row.tableCells || [])
+          .map((cell) => extractTextFromElements(cell.content).trim())
+          .filter(Boolean);
+        if (rowCells.length > 0) {
+          chunks.push(rowCells.join(' ｜ '));
+        }
+      }
+      chunks.push('\n');
+    } else if (el.tableOfContents?.content) {
+      chunks.push(extractTextFromElements(el.tableOfContents.content));
+    }
+  }
+
+  return chunks.join('');
+};
+
+const flattenDocTabs = (tabs?: GoogleDocTab[]): GoogleDocTab[] => {
+  if (!Array.isArray(tabs)) return [];
+  const result: GoogleDocTab[] = [];
+  for (const tab of tabs) {
+    result.push(tab);
+    if (tab.childTabs && tab.childTabs.length > 0) {
+      result.push(...flattenDocTabs(tab.childTabs));
+    }
+  }
+  return result;
+};
+
+const extractFullTextFromGoogleDoc = (docData: GoogleDocResponse): string => {
+  const allTabs = flattenDocTabs(docData.tabs);
+  let rawText = '';
+
+  if (allTabs.length > 0) {
+    const tabTexts = allTabs
+      .map((tab) => {
+        const title = tab.tabProperties?.title?.trim();
+        const bodyText = extractTextFromElements(tab.documentTab?.body?.content).trim();
+        if (!bodyText) return '';
+        return allTabs.length > 1 && title ? `【${title}】\n${bodyText}` : bodyText;
+      })
+      .filter(Boolean);
+    rawText = tabTexts.join('\n\n');
+  } else {
+    rawText = extractTextFromElements(docData.body?.content);
+  }
+
+  return rawText
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+};
+
 const parseTranscriptLine = (
   line: string,
   managerName: string,
@@ -307,14 +418,24 @@ export default function App() {
   const [docUrl, setDocUrl] = useState('');
   const [omitTranscriptOnSave, setOmitTranscriptOnSave] = useState(false);
 
-  // リアルタイム音声認識（話者切替なし ＋ オフレコ一時ミュート対応）
+  // Google Docs API 読み込み用State
+  const [isFetchingDoc, setIsFetchingDoc] = useState(false);
+  const [docFetchStatus, setDocFetchStatus] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  // リアルタイム音声認識（オフレコ一時ミュート対応）
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
   const [interimText, setInterimText] = useState('');
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const keepRecordingRef = useRef(false);
 
-  // AI要約・途中停止制御State
+  // AI要約・エラー時バックアップ切替State
   const [isSummarizing, setIsSummarizing] = useState(false);
+  const [summaryThinkingText, setSummaryThinkingText] = useState('');
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [summarySource, setSummarySource] = useState<'ai' | 'fallback' | null>(null);
   const [summaryDraft, setSummaryDraft] = useState<AISummaryResult | null>(null);
   const [selectedManagerActions, setSelectedManagerActions] = useState<boolean[]>([]);
   const [selectedMemberActions, setSelectedMemberActions] = useState<boolean[]>([]);
@@ -390,7 +511,133 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    if (confirm('ログアウトしますか？')) await signOut(auth);
+    if (confirm('ログアウトしますか？')) {
+      sessionStorage.removeItem(GDOCS_TOKEN_STORAGE_KEY);
+      sessionStorage.removeItem(GDOCS_TOKEN_EXPIRY_KEY);
+      await signOut(auth);
+    }
+  };
+
+  // =========================================
+  // 📥 Google Docs API でMeet文字起こしドキュメントを直接読み込む（案A）
+  // =========================================
+  const requestGoogleDocsAccessToken = async (forceRefresh = false): Promise<string> => {
+    if (!forceRefresh) {
+      const cached = sessionStorage.getItem(GDOCS_TOKEN_STORAGE_KEY);
+      const exp = Number(sessionStorage.getItem(GDOCS_TOKEN_EXPIRY_KEY) || '0');
+      if (cached && Date.now() < exp) {
+        return cached;
+      }
+    }
+
+    const docsProvider = new GoogleAuthProvider();
+    docsProvider.addScope('https://www.googleapis.com/auth/documents.readonly');
+    const params: Record<string, string> = {};
+    if (user?.email) {
+      params.login_hint = user.email;
+    }
+    if (forceRefresh) {
+      params.prompt = 'consent';
+    }
+    docsProvider.setCustomParameters(params);
+
+    const result = await signInWithPopup(auth, docsProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    const token = credential?.accessToken;
+    if (!token) {
+      throw new Error('Googleドキュメントの読み取りアクセストークンを取得できませんでした。');
+    }
+
+    // 50分間有効としてセッションに保持
+    sessionStorage.setItem(GDOCS_TOKEN_STORAGE_KEY, token);
+    sessionStorage.setItem(GDOCS_TOKEN_EXPIRY_KEY, String(Date.now() + 50 * 60 * 1000));
+    return token;
+  };
+
+  const handleImportGoogleDoc = async () => {
+    const docId = extractDocIdFromUrl(docUrl);
+    if (!docId) {
+      setDocFetchStatus({
+        type: 'error',
+        text: '有効なGoogleドキュメントのURL（https://docs.google.com/document/d/...）を入力してください。',
+      });
+      return;
+    }
+
+    setIsFetchingDoc(true);
+    setDocFetchStatus(null);
+
+    try {
+      let token = await requestGoogleDocsAccessToken(false);
+      const apiUrl = `https://docs.googleapis.com/v1/documents/${docId}?includeTabsContent=true`;
+
+      let response = await fetch(apiUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      // トークン期限切れ・権限不足（401）の場合は一度だけ再認証してリトライ
+      if (response.status === 401) {
+        sessionStorage.removeItem(GDOCS_TOKEN_STORAGE_KEY);
+        token = await requestGoogleDocsAccessToken(true);
+        response = await fetch(apiUrl, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      }
+
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        const rawMsg: string = errData?.error?.message || '';
+
+        if (
+          response.status === 403 &&
+          (rawMsg.includes('Google Docs API has not been used') ||
+            rawMsg.includes('is disabled'))
+        ) {
+          throw new Error(
+            'Google Cloud Console（プロジェクト: one-on-one-log）で「Google Docs API」を有効化してください。'
+          );
+        }
+        if (response.status === 403) {
+          throw new Error(
+            'このドキュメントの閲覧権限がないか、社内ポリシーでブロックされています。ログイン中のアカウントに閲覧権限があるか確認してください。'
+          );
+        }
+        if (response.status === 404) {
+          throw new Error('ドキュメントが見つかりませんでした。URLをご確認ください。');
+        }
+        throw new Error(rawMsg || `ドキュメント取得エラー (${response.status})`);
+      }
+
+      const docData = (await response.json()) as GoogleDocResponse;
+      const extractedText = extractFullTextFromGoogleDoc(docData);
+
+      if (!extractedText) {
+        setDocFetchStatus({
+          type: 'error',
+          text: 'ドキュメント内にテキストが見つかりませんでした。',
+        });
+        return;
+      }
+
+      if (transcript.trim()) {
+        const overwrite = confirm(
+          '現在の会話ログ欄を上書きして読み込みますか？\n（「キャンセル」を押すと末尾に追記します）'
+        );
+        setTranscript((prev) => (overwrite ? extractedText : `${prev}\n\n${extractedText}`));
+      } else {
+        setTranscript(extractedText);
+      }
+
+      setDocFetchStatus({
+        type: 'success',
+        text: `✓「${docData.title || 'ドキュメント'}」から本文を読み込みました（${extractedText.length.toLocaleString()}文字）`,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '読み込みに失敗しました';
+      setDocFetchStatus({ type: 'error', text: `⚠️ ${msg}` });
+    } finally {
+      setIsFetchingDoc(false);
+    }
   };
 
   // =========================================
@@ -409,7 +656,6 @@ export default function App() {
       return;
     }
 
-    // 既存のインスタンスがあれば一度止める
     keepRecordingRef.current = false;
     recognitionRef.current?.stop();
 
@@ -479,7 +725,7 @@ export default function App() {
   };
 
   // =========================================
-  // 🤖 AI要約（話者名なし・ミュート欠落ありでも文脈補完）
+  // 🤖 Gemini AI要約 ＋ Task-AI方式のエラー時バックアップ切り替え
   // =========================================
   const getTargetMemberInfo = () => {
     const found = members.find((m) => m.id === selectedMemberId);
@@ -497,22 +743,31 @@ export default function App() {
     };
   };
 
-  const applySummaryDraft = (result: AISummaryResult) => {
+  const applySummaryDraft = (result: AISummaryResult, source: 'ai' | 'fallback') => {
     setSummaryDraft(result);
+    setSummarySource(source);
+    setSummaryError(null);
     setSelectedManagerActions(result.managerActions.map(() => true));
     setSelectedMemberActions(result.memberActions.map(() => true));
+  };
+
+  const handleUseBackupSummary = () => {
+    const target = getTargetMemberInfo();
+    if (!target.name) {
+      alert('先に対象の部員を選択（または氏名を入力）してください。');
+      return;
+    }
+    applySummaryDraft(buildFallbackSummary(target.name, rawMemo, transcript), 'fallback');
   };
 
   const handleCancelSummary = (useInstantFallback = false) => {
     summaryCancelledRef.current = true;
     abortSummaryRef.current?.abort();
     setIsSummarizing(false);
+    setSummaryThinkingText('');
 
     if (useInstantFallback) {
-      const target = getTargetMemberInfo();
-      if (target.name) {
-        applySummaryDraft(buildFallbackSummary(target.name, rawMemo, transcript));
-      }
+      handleUseBackupSummary();
     }
   };
 
@@ -527,21 +782,33 @@ export default function App() {
       return;
     }
 
-    // 録音中なら一時ミュートに切り替えてから要約する
     if (recordingState === 'recording') {
       handleMuteRecording();
     }
 
     summaryCancelledRef.current = false;
+    setSummaryError(null);
     setIsSummarizing(true);
+    setSummaryThinkingText('Gemini AIで面談内容を分析中...');
 
     try {
-      if (GEMINI_API_KEY) {
-        const prompt = `あなたはマネジメント支援AIです。以下の1on1面談の「ざっくりメモ」と「会話ログ」を分析し、面談記録と、部長側・対象部員側それぞれのネクストアクションを構造化JSONのみで出力してください。
+      if (!GEMINI_API_KEY) {
+        throw new Error(
+          'Vercelに環境変数 VITE_GEMINI_API_KEY がまだ設定されていないか、再デプロイ前です。'
+        );
+      }
 
-※会話ログには話者ラベルがない場合や、オフレコ（一時ミュート）により途中が省略されている場合があります。発言の文脈および「ざっくりメモ」から双方の意図を自然に補完して要約してください。
+      const managerDisplayName = user?.displayName || '面談担当者（部長）';
+      const prompt = `あなたは企業内の1on1マネジメント支援AIです。以下の「ざっくりメモ」と「会話ログ（Google Meet文字起こし等）」を読み取り、事実に即した正確な面談要約と双方のネクストアクションをJSON形式のみで出力してください。
 
-【対象部員】${target.name}（${target.department}）
+【重要な厳守ルール】
+1. 会話ログおよびメモで実際に言及された事実・発言のみに基づいて整理してください。話されていない転職意向や不満などを勝手に推測・創作しないでください。
+2. 会話ログに話者名が含まれる場合は、面談担当者「${managerDisplayName}」と対象部員「${target.name}」の発言を区別して文脈を把握してください。話者名がない場合や途中が省略されている場合は、発言内容と「ざっくりメモ」から自然に補完してください。
+3. managerActionsには「面談担当者（部長側）が引き受けた確認・調整・フォロー」、memberActionsには「対象部員本人が取り組む業務・準備・振り返り」を分けて具体的に記載してください。
+4. riskLevelは、離職・休職・深刻な不調やハラスメントの兆候が明確な場合のみ「高リスク」、業務過多や強い悩み・ミスマッチがある場合のみ「要注意」、それ以外の通常の面談は「通常」としてください。
+
+【面談担当者】${managerDisplayName}
+【対象部員】${target.name}（所属：${target.department}）
 【ざっくりメモ】
 ${rawMemo || 'なし'}
 【会話ログ】
@@ -549,71 +816,108 @@ ${transcript || 'なし'}
 
 【出力JSON形式】
 {
-  "overview": "面談全体の簡潔な要約（1〜2文）",
-  "issues": "現状の課題",
-  "background": "課題の背景・要因",
-  "direction": "解決に向けた方向性・サポート方針",
-  "managerActions": ["部長側が取り組むネクストアクション1", "部長側アクション2"],
-  "memberActions": ["対象部員本人が取り組むネクストアクション1", "部員側アクション2"],
+  "overview": "面談全体の簡潔で的確な要約（2〜3文）",
+  "issues": "面談で挙がった現状の課題・論点",
+  "background": "その課題が生じている背景・要因",
+  "direction": "話し合いで合意した解決の方向性・今後の方針",
+  "managerActions": ["部長側が実行する具体的なネクストアクション"],
+  "memberActions": ["対象部員本人が実行する具体的なネクストアクション"],
   "riskLevel": "通常 または 要注意 または 高リスク"
 }`;
 
-        const models = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
-        for (const modelName of models) {
-          if (summaryCancelledRef.current) return;
-          const controller = new AbortController();
-          abortSummaryRef.current = controller;
-          const timeoutId = setTimeout(() => controller.abort(), 15000);
+      // 現行の安定モデルから軽量モデルへ自動フォールバック
+      const models = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+      let lastErrorMsg = 'AIサーバーとの通信に失敗しました';
 
-          try {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${GEMINI_API_KEY}`;
-            const response = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              signal: controller.signal,
-              body: JSON.stringify({
-                contents: [{ role: 'user', parts: [{ text: prompt }] }],
-                generationConfig: { responseMimeType: 'application/json' },
-              }),
-            });
-            clearTimeout(timeoutId);
+      for (let i = 0; i < models.length; i++) {
+        if (summaryCancelledRef.current) return;
+        if (i > 0) {
+          setSummaryThinkingText(`混雑のため軽量モデル（${models[i]}）へ自動切り替え中...`);
+        }
 
-            if (!response.ok) continue;
+        const controller = new AbortController();
+        abortSummaryRef.current = controller;
+        const timeoutId = setTimeout(() => controller.abort(), 25000);
 
-            const data = await response.json();
-            const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-            const parsed = JSON.parse(
-              rawText.replace(/```json\n?|\n?```/g, '').trim()
-            ) as Partial<AISummaryResult>;
-            const normalized: AISummaryResult = {
-              overview: parsed.overview || '',
-              issues: parsed.issues || '',
-              background: parsed.background || '',
-              direction: parsed.direction || '',
-              managerActions: Array.isArray(parsed.managerActions) ? parsed.managerActions : [],
-              memberActions: Array.isArray(parsed.memberActions) ? parsed.memberActions : [],
-              riskLevel:
-                parsed.riskLevel === '高リスク' || parsed.riskLevel === '要注意'
-                  ? parsed.riskLevel
-                  : '通常',
-            };
-            if (!summaryCancelledRef.current) {
-              applySummaryDraft(normalized);
+        try {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${models[i]}:generateContent?key=${GEMINI_API_KEY}`;
+          const response = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              contents: [{ role: 'user', parts: [{ text: prompt }] }],
+              generationConfig: {
+                responseMimeType: 'application/json',
+                temperature: 0.2,
+              },
+            }),
+          });
+          clearTimeout(timeoutId);
+
+          if (!response.ok) {
+            const errJson = await response.json().catch(() => ({}));
+            const apiMsg: string = errJson?.error?.message || `エラー (${response.status})`;
+            lastErrorMsg = apiMsg;
+
+            // APIキー自体が無効（400 / 403）な場合は即座にループを抜けて通知
+            if (response.status === 400 || response.status === 403) {
+              break;
             }
-            return;
-          } catch {
-            clearTimeout(timeoutId);
-            if (summaryCancelledRef.current) return;
+            // 503混雑・429制限・404モデル未対応は次のモデルへ自動リレー
+            continue;
           }
+
+          const data = await response.json();
+          const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          const parsed = JSON.parse(
+            rawText.replace(/```json\n?|\n?```/g, '').trim()
+          ) as Partial<AISummaryResult>;
+
+          const normalized: AISummaryResult = {
+            overview: parsed.overview || '',
+            issues: parsed.issues || '',
+            background: parsed.background || '',
+            direction: parsed.direction || '',
+            managerActions: Array.isArray(parsed.managerActions) ? parsed.managerActions : [],
+            memberActions: Array.isArray(parsed.memberActions) ? parsed.memberActions : [],
+            riskLevel:
+              parsed.riskLevel === '高リスク' || parsed.riskLevel === '要注意'
+                ? parsed.riskLevel
+                : '通常',
+          };
+
+          if (!summaryCancelledRef.current) {
+            applySummaryDraft(normalized, 'ai');
+          }
+          return;
+        } catch (err: unknown) {
+          clearTimeout(timeoutId);
+          if (summaryCancelledRef.current) return;
+          const isAbort =
+            typeof err === 'object' &&
+            err !== null &&
+            'name' in err &&
+            (err as { name?: string }).name === 'AbortError';
+          lastErrorMsg = isAbort
+            ? 'AI応答がタイムアウトしました'
+            : err instanceof Error
+            ? err.message
+            : '通信エラーが発生しました';
         }
       }
 
       if (!summaryCancelledRef.current) {
-        applySummaryDraft(buildFallbackSummary(target.name, rawMemo, transcript));
+        setSummaryError(lastErrorMsg);
+      }
+    } catch (err: unknown) {
+      if (!summaryCancelledRef.current) {
+        setSummaryError(err instanceof Error ? err.message : 'AI要約エラーが発生しました');
       }
     } finally {
       if (!summaryCancelledRef.current) {
         setIsSummarizing(false);
+        setSummaryThinkingText('');
       }
     }
   };
@@ -712,7 +1016,10 @@ ${transcript || 'なし'}
       setPrivateMemo('');
       setTranscript('');
       setDocUrl('');
+      setDocFetchStatus(null);
       setSummaryDraft(null);
+      setSummarySource(null);
+      setSummaryError(null);
       setSelectedManagerActions([]);
       setSelectedMemberActions([]);
 
@@ -729,7 +1036,7 @@ ${transcript || 'なし'}
   };
 
   // =========================================
-  // ✏️ 保存済み1on1ログのあとから編集（部署・メール・要約など）
+  // ✏️ 保存済み1on1ログのあとから編集
   // =========================================
   const openLogModal = (log: OneOnOneLog) => {
     setSelectedLogId(log.id);
@@ -802,7 +1109,6 @@ ${transcript || 'なし'}
         },
       });
 
-      // 部署・メールアドレス・氏名・面談日が変わった場合、紐づく課題カードも連動更新
       const linkedActions = actions.filter((a) => a.logId === log.id);
       if (linkedActions.length > 0) {
         await Promise.all(
@@ -952,7 +1258,7 @@ ${transcript || 'なし'}
             1on1 Log AI
           </h1>
           <p className="text-slate-500 text-xs mb-6 leading-relaxed">
-            リアルタイム文字起こし＆AI要約で1on1を資産に。<br />
+            Google Meet文字起こし連携＆AI要約で1on1を資産に。<br />
             記録した部長と本人だけのセキュアな面談管理
           </p>
           <button
@@ -1301,7 +1607,6 @@ ${transcript || 'なし'}
               )}
             </div>
 
-            {/* 1on1ログ履歴 */}
             <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -1401,16 +1706,16 @@ ${transcript || 'なし'}
         )}
 
         {/* =========================================
-            【2】1on1記録（オフレコ一時ミュート対応・話者切替なし）
+            【2】1on1記録（Google Meet URL直接読込 ＋ オフレコ録音 ＋ Gemini要約）
         ========================================= */}
         {activeTab === 'record' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-            {/* 左カラム：入力＆録音 */}
+            {/* 左カラム：入力・Google Meet連携・録音 */}
             <div className="bg-white p-4 md:p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-3.5">
               <div>
                 <h2 className="text-base font-black text-slate-900">🎙️ 1on1を記録する</h2>
                 <p className="text-[11px] text-slate-500">
-                  話者切り替え不要。センシティブな話題のときはいつでも「オフレコ（一時ミュート）」にできます
+                  Google Meet文字起こしドキュメントのURL読込、または対面録音に対応しています
                 </p>
               </div>
 
@@ -1469,9 +1774,45 @@ ${transcript || 'なし'}
                 </div>
               )}
 
-              {/* 録音コントロールパネル（大きく押しやすい3状態UI） */}
+              {/* ★Google Meet / GoogleドキュメントURLから1秒読込パネル */}
+              <div className="bg-blue-50/60 p-3 rounded-xl border border-blue-200/90 space-y-2">
+                <label className="text-[11px] font-bold text-blue-900 block">
+                  📄 Google Meet 文字起こしドキュメント連携（URLから自動取得）
+                </label>
+                <div className="flex flex-col sm:flex-row gap-1.5">
+                  <input
+                    type="url"
+                    placeholder="https://docs.google.com/document/d/..."
+                    value={docUrl}
+                    onChange={(e) => {
+                      setDocUrl(e.target.value);
+                      if (docFetchStatus) setDocFetchStatus(null);
+                    }}
+                    className="flex-1 bg-white text-slate-900 placeholder:text-slate-400 border border-blue-300 rounded-lg px-3 py-1.5 text-xs outline-none focus:border-blue-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleImportGoogleDoc}
+                    disabled={isFetchingDoc || !docUrl.trim()}
+                    className="bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white text-xs font-bold px-3.5 py-1.5 rounded-lg shadow-sm shrink-0 transition-colors"
+                  >
+                    {isFetchingDoc ? '読込中...' : '📥 本文を読み込む'}
+                  </button>
+                </div>
+                {docFetchStatus && (
+                  <p
+                    className={`text-[11px] font-medium leading-relaxed ${
+                      docFetchStatus.type === 'success' ? 'text-emerald-700' : 'text-rose-700'
+                    }`}
+                  >
+                    {docFetchStatus.text}
+                  </p>
+                )}
+              </div>
+
+              {/* 対面用：リアルタイム音声文字起こし（オフレコ一時ミュート対応） */}
               <div
-                className={`p-3 rounded-xl border transition-all space-y-2 ${
+                className={`p-2.5 rounded-xl border transition-all space-y-1.5 ${
                   recordingState === 'recording'
                     ? 'bg-rose-50/80 border-rose-300'
                     : recordingState === 'muted'
@@ -1482,18 +1823,18 @@ ${transcript || 'なし'}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     {recordingState === 'idle' && (
-                      <span className="text-xs font-bold text-slate-700">
-                        🎙️ 音声文字起こし（待機中）
+                      <span className="text-[11px] font-bold text-slate-600">
+                        🎙️ 対面マイク文字起こし（サブ機能）
                       </span>
                     )}
                     {recordingState === 'recording' && (
                       <span className="text-xs font-extrabold text-rose-700 flex items-center gap-1.5">
-                        <span className="w-2.5 h-2.5 bg-rose-600 rounded-full animate-ping" />
+                        <span className="w-2 h-2 bg-rose-600 rounded-full animate-ping" />
                         録音・文字起こし中
                       </span>
                     )}
                     {recordingState === 'muted' && (
-                      <span className="text-xs font-extrabold text-amber-800 flex items-center gap-1.5">
+                      <span className="text-xs font-extrabold text-amber-800">
                         🔇 オフレコ（一時ミュート中）
                       </span>
                     )}
@@ -1504,44 +1845,42 @@ ${transcript || 'なし'}
                       <button
                         type="button"
                         onClick={startRecognitionEngine}
-                        className="bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold px-3.5 py-1.5 rounded-lg shadow-sm transition-all active:scale-95"
+                        className="bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 text-[11px] font-bold px-3 py-1 rounded-lg transition-all"
                       >
                         🎙️ 録音開始
                       </button>
                     )}
-
                     {recordingState === 'recording' && (
                       <>
                         <button
                           type="button"
                           onClick={handleMuteRecording}
-                          className="bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm transition-all"
+                          className="bg-amber-500 hover:bg-amber-600 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg"
                         >
-                          ⏸ オフレコ（一時ミュート）
+                          ⏸ 一時ミュート
                         </button>
                         <button
                           type="button"
                           onClick={handleStopRecording}
-                          className="bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold px-3 py-1.5 rounded-lg"
+                          className="bg-slate-800 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg"
                         >
                           ⏹ 終了
                         </button>
                       </>
                     )}
-
                     {recordingState === 'muted' && (
                       <>
                         <button
                           type="button"
                           onClick={startRecognitionEngine}
-                          className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm transition-all"
+                          className="bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg"
                         >
-                          🎙️ 録音を再開
+                          🎙️ 再開
                         </button>
                         <button
                           type="button"
                           onClick={handleStopRecording}
-                          className="bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold px-3 py-1.5 rounded-lg"
+                          className="bg-slate-800 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg"
                         >
                           ⏹ 終了
                         </button>
@@ -1549,26 +1888,27 @@ ${transcript || 'なし'}
                     )}
                   </div>
                 </div>
-
                 {recordingState === 'recording' && (
                   <p className="text-[11px] text-rose-700 truncate">
-                    {interimText || 'マイク聞き取り中...（オフレコにしたい時は一時ミュートを押してください）'}
-                  </p>
-                )}
-                {recordingState === 'muted' && (
-                  <p className="text-[11px] text-amber-800">
-                    マイクを停止しています。この間の会話は一切記録されません（再開すると続きから追記されます）。
+                    {interimText || 'マイク聞き取り中...'}
                   </p>
                 )}
               </div>
 
               <div>
-                <label className="text-[11px] font-bold text-slate-700 block mb-1">
-                  🗣️ 会話ログ（自動文字起こし ／ Meet等のテキスト貼り付け）
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[11px] font-bold text-slate-700">
+                    🗣️ 会話ログ全文（URL読込・録音・直接編集）
+                  </label>
+                  {transcript && (
+                    <span className="text-[10px] text-slate-400">
+                      {transcript.length.toLocaleString()}文字
+                    </span>
+                  )}
+                </div>
                 <textarea
                   rows={5}
-                  placeholder="録音するとここに自動で追記されます。ミュート中に話した内容で要約に含めたい結論だけ下の「ざっくりメモ」に添えると綺麗にまとまります。"
+                  placeholder="上のURL読込ボタンを押すと自動で本文が入ります。直接コピー＆ペーストや手直しも可能です。"
                   value={transcript}
                   onChange={(e) => setTranscript(e.target.value)}
                   className="w-full bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-xl px-3 py-2 text-xs leading-relaxed outline-none focus:border-emerald-500"
@@ -1581,7 +1921,7 @@ ${transcript || 'なし'}
                 </label>
                 <textarea
                   rows={2}
-                  placeholder="例：現在の担当業務と強みのギャップに悩んでいる。来月以降の業務配分の見直しを検討。"
+                  placeholder="例：来期の担当プロジェクトの希望と、現在の業務負荷についてすり合わせ。"
                   value={rawMemo}
                   onChange={(e) => setRawMemo(e.target.value)}
                   className="w-full bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-xl px-3 py-2 text-xs outline-none focus:border-emerald-500"
@@ -1594,20 +1934,12 @@ ${transcript || 'なし'}
                 </label>
                 <textarea
                   rows={2}
-                  placeholder="例：オフレコ相談あり。引き留め最優先で来週人事部長と調整する。"
+                  placeholder="例：オフレコ相談あり。来週人事と配置について相談する。"
                   value={privateMemo}
                   onChange={(e) => setPrivateMemo(e.target.value)}
                   className="w-full bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-lg px-3 py-1.5 text-xs outline-none focus:border-slate-500"
                 />
               </div>
-
-              <input
-                type="url"
-                placeholder="元ドキュメントURL（任意）"
-                value={docUrl}
-                onChange={(e) => setDocUrl(e.target.value)}
-                className="w-full bg-white text-slate-900 placeholder:text-slate-400 border border-slate-300 rounded-lg px-3 py-1.5 text-xs outline-none focus:border-emerald-500"
-              />
 
               {!isSummarizing ? (
                 <button
@@ -1618,15 +1950,17 @@ ${transcript || 'なし'}
                   ✨ AIで面談内容・課題を要約する
                 </button>
               ) : (
-                <div className="bg-emerald-50 border border-emerald-200 p-2.5 rounded-xl flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-emerald-800">🤖 要約を作成中...</span>
+                <div className="bg-emerald-50 border border-emerald-200 p-2.5 rounded-xl flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-emerald-800">
+                    🤖 {summaryThinkingText || '要約を作成中...'}
+                  </span>
                   <div className="flex gap-1.5">
                     <button
                       type="button"
                       onClick={() => handleCancelSummary(true)}
                       className="text-[11px] font-bold bg-white text-emerald-700 border border-emerald-300 px-2.5 py-1 rounded-lg"
                     >
-                      ⚡ 即時自動要約
+                      ⚡ バックアップ要約へ切替
                     </button>
                     <button
                       type="button"
@@ -1638,13 +1972,50 @@ ${transcript || 'なし'}
                   </div>
                 </div>
               )}
+
+              {/* Task-AI方式：AIエラー時の再試行＆バックアップ自動要約バナー */}
+              {summaryError && (
+                <div className="bg-amber-50 border border-amber-200 text-amber-950 p-3.5 rounded-xl space-y-2.5">
+                  <p className="text-xs font-bold leading-relaxed">
+                    ⚠️ Gemini AIでの要約に失敗しました：{summaryError}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={handleGenerateSummary}
+                      className="bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm"
+                    >
+                      🔄 もう一度AIで試す
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleUseBackupSummary}
+                      className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm"
+                    >
+                      ⚡ バックアップ自動要約で作成する
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* 右カラム：AI出力プレビュー＆保存 */}
             <div className="bg-white p-4 md:p-5 rounded-2xl border border-slate-200/80 shadow-sm space-y-3.5">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-base font-black text-slate-900">📄 要約・課題プレビュー</h3>
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-base font-black text-slate-900">📄 要約・課題プレビュー</h3>
+                    {summarySource === 'ai' && (
+                      <span className="text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-300 px-2 py-0.5 rounded-full">
+                        ✨ Gemini AI生成
+                      </span>
+                    )}
+                    {summarySource === 'fallback' && (
+                      <span className="text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-300 px-2 py-0.5 rounded-full">
+                        ⚡ バックアップ生成
+                      </span>
+                    )}
+                  </div>
                   <p className="text-[11px] text-slate-500">
                     部長用・対象者用アクションはお互い非公開で登録されます
                   </p>
@@ -1673,7 +2044,7 @@ ${transcript || 'なし'}
                 <div className="text-center py-16 border border-dashed border-slate-200 rounded-xl space-y-1.5">
                   <p className="text-3xl">🤖</p>
                   <p className="text-xs font-bold text-slate-600">
-                    左側の録音ログやメモから要約ボタンを押してください
+                    GoogleドキュメントのURL読込またはメモ入力後に要約ボタンを押してください
                   </p>
                 </div>
               ) : (
@@ -1825,7 +2196,6 @@ ${transcript || 'なし'}
                     ))}
                   </div>
 
-                  {/* センシティブ面談向け：全文を残さないオプション */}
                   <label className="flex items-center gap-2 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200 cursor-pointer">
                     <input
                       type="checkbox"
@@ -2200,7 +2570,6 @@ ${transcript || 'なし'}
               onClick={(e) => e.stopPropagation()}
               className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-xl w-full max-h-[88vh] flex flex-col overflow-hidden"
             >
-              {/* モーダルヘッダー */}
               <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-start justify-between gap-3">
                 <div>
                   <div className="flex flex-wrap items-center gap-1.5 mb-1">
@@ -2245,7 +2614,6 @@ ${transcript || 'なし'}
                 </div>
               </div>
 
-              {/* 編集モード */}
               {isEditingLog && editLogForm ? (
                 <div className="flex-1 overflow-y-auto p-5 space-y-3 text-xs">
                   <div className="bg-emerald-50/50 border border-emerald-200 p-3 rounded-xl space-y-2.5">
@@ -2509,7 +2877,6 @@ ${transcript || 'なし'}
                   </div>
                 </div>
               ) : (
-                /* 閲覧モード */
                 <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs md:text-sm">
                   {isManagerViewer && selectedLog.privateMemo && (
                     <div className="bg-slate-900 text-white p-3.5 rounded-xl space-y-1">
