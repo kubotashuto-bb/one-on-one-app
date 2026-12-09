@@ -826,7 +826,7 @@ ${transcript || 'なし'}
 }`;
 
       // 現行の安定モデルから軽量モデルへ自動フォールバック
-      const models = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+      const models = ['gemini-3.8-flash'];
       let lastErrorMsg = 'AIサーバーとの通信に失敗しました';
 
       for (let i = 0; i < models.length; i++) {
